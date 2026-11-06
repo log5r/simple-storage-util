@@ -9,7 +9,6 @@ struct StorageScopeApp: App {
         WindowGroup("StorageScope") {
             ContentView(store: store)
                 .frame(minWidth: 1080, minHeight: 720)
-                .tint(Palette.accent)
         }
         .defaultSize(width: 1320, height: 900)
         .commands {

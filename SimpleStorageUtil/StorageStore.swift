@@ -18,7 +18,7 @@ enum StorageRoute: String, CaseIterable, Identifiable {
         switch self {
         case .overview: return "square.grid.2x2"
         case .largeFiles: return "doc.text.magnifyingglass"
-        case .systemData: return "externaldrive.badge.gearshape"
+        case .systemData: return "shippingbox"
         }
     }
 }

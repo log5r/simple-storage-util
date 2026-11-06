@@ -28,14 +28,8 @@ struct StorageMapView: View {
             let rectangles = StorageMapLayout.rectangles(for: mapItems,
                                                         in: CGRect(origin: .zero, size: geometry.size))
             if mapItems.isEmpty {
-                VStack(spacing: 10) {
-                    Image(systemName: "square.grid.2x2")
-                        .font(.system(size: 25, weight: .light))
-                    Text("表示できるデータがありません")
-                        .font(.system(size: 12))
-                }
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                ContentUnavailableView("表示できるデータがありません",
+                                       systemImage: "square.grid.2x2")
             } else {
                 ZStack(alignment: .topLeading) {
                     ForEach(rectangles) { rectangle in
@@ -85,7 +79,7 @@ private struct StorageMapItem: Identifiable {
     var help: String {
         if let entry {
             return "\(entry.name) — \(formattedBytes)\n\(entry.url.path)" +
-                (entry.isDirectory ? "\nダブルクリック、またはフォーカスして⌘↓でフォルダを開く" : "")
+                (entry.isDirectory && !entry.isSymbolicLink ? "\nダブルクリック、またはフォーカスして⌘↓でフォルダを開く" : "")
         }
         return "その他 \(groupedCount) 項目 — \(formattedBytes)\nすべての項目は下の一覧で確認できます。"
     }
@@ -158,28 +152,28 @@ private struct StorageMapTile: View {
                 } label: {
                     tileContent
                 }
-                .buttonStyle(StorageMapButtonStyle())
+                .buttonStyle(.plain)
                 .focused($isFocused)
                 .simultaneousGesture(TapGesture(count: 2).onEnded {
-                    if entry.isDirectory { onOpen(entry) }
+                    if entry.isDirectory && !entry.isSymbolicLink { onOpen(entry) }
                 })
                 .onKeyPress(.downArrow, phases: .down) { press in
-                    guard press.modifiers == .command, entry.isDirectory else { return .ignored }
+                    guard press.modifiers == .command, entry.isDirectory, !entry.isSymbolicLink else { return .ignored }
                     onOpen(entry)
                     return .handled
                 }
                 .contextMenu {
                     Button("選択") { onSelect(entry) }
-                    if entry.isDirectory {
+                    if entry.isDirectory && !entry.isSymbolicLink {
                         Button("フォルダを開く") { onOpen(entry) }
                     }
                 }
                 .accessibilityActions {
-                    if entry.isDirectory {
+                    if entry.isDirectory && !entry.isSymbolicLink {
                         Button("フォルダを開く") { onOpen(entry) }
                     }
                 }
-                .accessibilityHint(entry.isDirectory ? "項目を選択します。アクションからフォルダを開けます" : "項目を選択します")
+                .accessibilityHint(entry.isDirectory && !entry.isSymbolicLink ? "項目を選択します。アクションからフォルダを開けます" : "項目を選択します")
             } else {
                 tileContent
                     .accessibilityHint("内訳はファイル一覧で確認できます")
@@ -243,17 +237,5 @@ private struct StorageMapTile: View {
         }
         .contentShape(RoundedRectangle(cornerRadius: 7))
         .clipped()
-    }
-}
-
-private struct StorageMapButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .overlay {
-                if configuration.isPressed {
-                    RoundedRectangle(cornerRadius: 7)
-                        .strokeBorder(.white, lineWidth: 4)
-                }
-            }
     }
 }
