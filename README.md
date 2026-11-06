@@ -4,7 +4,7 @@
 
 ## 使い方
 
-1. `SimpleStorageUtil.xcodeproj` をXcodeで開き、`SimpleStorageUtil` スキームをMy Macで実行します。このリポジトリの新形式 `.xcproj` はXcode 27.2で検証しています。
+1. `SimpleStorageUtil.xcodeproj` をXcodeで開き、`SimpleStorageUtil` スキームをMy Macで実行します。初回は下記「ビルドと検証」の署名設定も確認してください。このリポジトリの新形式 `.xcproj` はXcode 27.2で検証しています。
 2. 「ホームフォルダ」「Mac全体」または「フォルダを選択」から解析を開始します。Mac全体は起動ディスクの `/System/Volumes/Data` を対象にします。外付けドライブは個別に選択してください。
 3. マップのクリックで詳細、ダブルクリックでフォルダの中へ移動します。マップ上のフォルダメニューやツールバーの戻るボタンで上の階層に戻れます。一覧には隠し項目も表示し、ツールバーの検索欄で名前・パスを絞り込めます。
 4. 「大きなファイル」はサイズ上位2,000件を表示・検索します。「システムデータの内訳」はLibraryのキャッシュ、ログ、アプリデータ、開発データ、バックアップを含むApplication Supportなどの候補へ案内します。
@@ -27,6 +27,10 @@
 UIはSwiftUI標準の`NavigationSplitView`、サイドバー`List`、`Table`、`inspector`、`Form`、`GroupBox`、`Gauge`、`searchable`を使用します。サイドバーとインスペクタは標準操作で開閉・幅変更できます。最新SDKでビルドしたmacOS 26以降では標準のナビゲーションやツールバーがLiquid Glassに対応し、スキャン開始ボタンには標準の`glassProminent`を使用します。macOS 14・15では標準の`borderedProminent`に切り替わります。独自描画は面積比を表す容量マップに限定し、データ表示部分にガラス効果を重ねません。方針は[AppleのLiquid Glass移行ガイド](https://developer.apple.com/documentation/technologyoverviews/adopting-liquid-glass)に沿っています。
 
 ## ビルドと検証
+
+開発チームは指定していません。ローカル実行ではアドホック署名を使います。Xcodeで署名設定を求められる場合は、ターゲットの「Signing & Capabilities」で「Sign to Run Locally」を選択してください。Apple Development署名を使う場合は自分のTeamを選択し、その際に追加される個人の署名設定はコミットに含めないでください。以下のコマンドでは、開発チームを指定せず署名なしでビルドできます。
+
+`xcuserdata/` と `*.xcuserstate` はGitの管理対象外です。Xcodeの個人設定は各自の環境に保持します。
 
 ```sh
 xcodebuild -project SimpleStorageUtil.xcodeproj \
@@ -71,3 +75,7 @@ PrivacyInfo.xcprivacyには、ユーザーに表示するアクセス・更新�
 - `AccessGuideView.swift` — 権限の説明・設定手順・フォルダ単位の許可・再試行
 - `StorageMapView.swift` — 面積比を維持した容量マップ
 - `Scripts/generate-icon.swift` — ベクター描画による再現可能なアイコン生成
+
+## ライセンス
+
+MIT License。全文は[LICENSE](LICENSE)を参照してください。
