@@ -13,11 +13,13 @@ private func expect(_ condition: @autoclosure () -> Bool, _ message: String) thr
 @MainActor
 private func waitUntilFinished(_ store: StorageStore) async throws {
     let deadline = Date().addingTimeInterval(10)
-    while store.isScanning {
+    while store.isScanning || store.isEvaluatingCleanup || store.isTrashing || store.isRestoring {
         guard Date() < deadline else { throw StoreTestFailure.assertion("Scan did not finish within 10 seconds") }
         try await Task.sleep(nanoseconds: 10_000_000)
     }
 }
+
+@MainActor private var cleanupStoreScanProbe: (() -> Void)?
 
 @main
 struct StorageStoreTests {
@@ -169,6 +171,234 @@ struct StorageStoreTests {
                        "A successful retry must replace old denial evidence without claiming global permission")
         }
         print("PASS permission preflight, typed denial evidence, one-time guide and sheet coordination")
+        // A private fixture and injected recycler exercise the real store flow
+        // without ever calling Finder or touching the user's Trash.
+        let cleanupHome = fixture.appendingPathComponent("cleanup-home", isDirectory: true).resolvingSymlinksInPath()
+        let cleanupDownloads = cleanupHome.appendingPathComponent("Downloads", isDirectory: true)
+        let simulatedTrash = fixture.appendingPathComponent("simulated-trash", isDirectory: true)
+        try fm.createDirectory(at: cleanupDownloads, withIntermediateDirectories: true)
+        try fm.createDirectory(at: simulatedTrash, withIntermediateDirectories: true)
+        for name in ["a.bin", "b.bin", "c.bin"] {
+            try Data(repeating: 1, count: 4096).write(to: cleanupDownloads.appendingPathComponent(name))
+        }
+        var recycled: [String] = []
+        let cleanupStore = StorageStore(homeDirectory: cleanupHome, recycle: { url in
+            recycled.append(url.lastPathComponent)
+            if url.lastPathComponent == "b.bin" {
+                return TrashRecycleResult(trashURL: nil, message: "Injected failure")
+            }
+            // Verify that scan requests cannot replace scope during a batch.
+            cleanupStoreScanProbe?()
+            let destination = simulatedTrash.appendingPathComponent(url.lastPathComponent)
+            do {
+                try fm.moveItem(at: url, to: destination)
+                return TrashRecycleResult(trashURL: destination, message: nil)
+            } catch {
+                return TrashRecycleResult(trashURL: nil, message: error.localizedDescription)
+            }
+        })
+        cleanupStore.cleanupSettings.minimumBytes = 1
+        cleanupStore.scan(url: cleanupDownloads)
+        try await waitUntilFinished(cleanupStore)
+        cleanupStore.route = .cleanup
+        try expect(cleanupStore.visibleCleanupEntries.count == 3, "Every qualifying file must be a candidate")
+        try expect(cleanupStore.selectedCleanupIDs.isEmpty, "Candidates must never be selected automatically")
+        guard let first = cleanupStore.visibleCleanupEntries.first else { throw StoreTestFailure.assertion("No cleanup candidate") }
+        cleanupStore.toggleCleanupSelection(first)
+        try expect(cleanupStore.selectedCleanupIDs.count == 1 && cleanupStore.selectedCleanupBytes == first.allocatedSize,
+                   "Only explicit selections should count toward cleanup")
+        cleanupStore.searchText = "a.bin"
+        try expect(cleanupStore.selectedCleanupIDs.isEmpty, "Searching must clear hidden selections")
+        cleanupStore.searchText = ""
+        cleanupStore.toggleCleanupSelection(first)
+        cleanupStore.cleanupFilter = .large
+        try expect(cleanupStore.selectedCleanupIDs.isEmpty, "Changing filter must clear selection")
+        cleanupStore.toggleCleanupSelection(first)
+        cleanupStore.cleanupSettings.unusedDays = 90
+        try await waitUntilFinished(cleanupStore)
+        try expect(cleanupStore.selectedCleanupIDs.isEmpty, "Changing criteria must clear selection")
+        cleanupStore.toggleCleanupSelection(first)
+        cleanupStore.route = .overview
+        try expect(cleanupStore.selectedCleanupIDs.isEmpty, "Changing route must clear selection")
+        cleanupStore.route = .cleanup
+        cleanupStore.toggleCleanupSelection(first)
+        cleanupStore.prepareCleanupTrash()
+        try expect(cleanupStore.pendingTrashPlan?.items.count == 1, "Review must freeze explicitly selected files")
+        guard let firstPlanID = cleanupStore.pendingTrashPlan?.id else {
+            throw StoreTestFailure.assertion("Expected first review plan")
+        }
+        cleanupStore.confirmTrash(planID: firstPlanID, acknowledged: false)
+        try expect(recycled.isEmpty && cleanupStore.pendingTrashPlan != nil, "Unacknowledged confirmation must do nothing")
+        // Simulate callbacks retained by an old sheet in a second window.
+        let staleConfirm = { cleanupStore.confirmTrash(planID: firstPlanID, acknowledged: true) }
+        let staleCancel = { cleanupStore.cancelTrashConfirmation(planID: firstPlanID) }
+        cleanupStore.cancelTrashConfirmation(planID: firstPlanID)
+        try expect(cleanupStore.pendingTrashPlan == nil && recycled.isEmpty, "Cancel must never recycle files")
+        guard let second = cleanupStore.visibleCleanupEntries.first(where: { $0.id != first.id }) else {
+            throw StoreTestFailure.assertion("Expected another file for stale-sheet regression")
+        }
+        cleanupStore.prepareTrash([second])
+        guard let replacementPlanID = cleanupStore.pendingTrashPlan?.id else {
+            throw StoreTestFailure.assertion("Expected replacement review plan")
+        }
+        staleConfirm()
+        try expect(recycled.isEmpty && !cleanupStore.isTrashing
+                   && cleanupStore.pendingTrashPlan?.id == replacementPlanID,
+                   "An old sheet must never confirm a newer plan with different files")
+        staleCancel()
+        try expect(cleanupStore.pendingTrashPlan?.id == replacementPlanID,
+                   "An old sheet dismissal must not cancel a newer plan")
+        cleanupStore.cancelTrashConfirmation(planID: replacementPlanID)
+        cleanupStore.scan()
+        try await waitUntilFinished(cleanupStore)
+        try expect(cleanupStore.selectedCleanupIDs.isEmpty, "Rescanning must clear selection")
+        print("PASS cleanup candidates, explicit selection, filter/search/scope reset and confirmation cancellation")
+
+        cleanupStore.clearCleanupSelection()
+        for entry in cleanupStore.visibleCleanupEntries { cleanupStore.toggleCleanupSelection(entry) }
+        cleanupStore.prepareCleanupTrash()
+        try expect(cleanupStore.pendingTrashPlan?.items.count == 3, "All reviewed files must be listed")
+        guard let batchPlanID = cleanupStore.pendingTrashPlan?.id else {
+            throw StoreTestFailure.assertion("Expected batch review plan")
+        }
+        cleanupStore.scan(url: nested)
+        try expect(cleanupStore.rootURL == cleanupDownloads && !cleanupStore.isScanning,
+                   "A pending confirmation must prevent replacing scan scope")
+        // Modify c after review. a succeeds, b fails in the fake API, c must
+        // be skipped before the fake API is called.
+        try Data([7, 8]).write(to: cleanupDownloads.appendingPathComponent("c.bin"))
+        cleanupStoreScanProbe = { cleanupStore.scan(url: nested) }
+        defer { cleanupStoreScanProbe = nil }
+        cleanupStore.confirmTrash(planID: batchPlanID, acknowledged: true)
+        cleanupStore.confirmTrash(planID: batchPlanID, acknowledged: true)
+        let trashDeadline = Date().addingTimeInterval(10)
+        while cleanupStore.isTrashing || cleanupStore.isScanning || cleanupStore.isEvaluatingCleanup {
+            guard Date() < trashDeadline else { throw StoreTestFailure.assertion("Cleanup did not finish") }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        try expect(recycled == ["a.bin", "b.bin"], "Changed files must be skipped and double submission prevented: \(recycled), \(cleanupStore.restoreHistoryError ?? cleanupStore.errorMessage ?? "no history error")")
+        try expect(cleanupStore.trashReport?.successCount == 1 && cleanupStore.trashReport?.failureCount == 2,
+                   "Report must preserve both partial success and per-file failure")
+        try expect(cleanupStore.trashReport?.outcomes.first(where: { $0.name == "b.bin" })?.message == "Injected failure",
+                   "Failure detail must remain visible after rescan")
+        try expect(cleanupStore.rootURL == cleanupDownloads && cleanupStore.result?.root.fileCount == 2,
+                   "Partial success must refresh inventory without changing scope")
+        try expect(cleanupStore.selectedCleanupIDs.isEmpty && cleanupStore.pendingTrashPlan == nil,
+                   "Cleanup completion must discard stale selections and review")
+        guard let firstReportID = cleanupStore.trashReport?.id else {
+            throw StoreTestFailure.assertion("Expected first move report")
+        }
+        cleanupStore.dismissTrashReport(reportID: firstReportID)
+        try expect(cleanupStore.trashReport == nil, "The result report must be dismissible")
+        guard let staleEntry = cleanupStore.visibleCleanupEntries.first(where: { $0.name == "b.bin" }) else {
+            throw StoreTestFailure.assertion("Failed item should remain in the refreshed inventory")
+        }
+        cleanupStore.prepareTrash([staleEntry])
+        guard let retryPlanID = cleanupStore.pendingTrashPlan?.id else {
+            throw StoreTestFailure.assertion("Expected retry review plan")
+        }
+        cleanupStore.confirmTrash(planID: retryPlanID, acknowledged: true)
+        let retryDeadline = Date().addingTimeInterval(10)
+        while cleanupStore.isTrashing || cleanupStore.isScanning || cleanupStore.isEvaluatingCleanup {
+            guard Date() < retryDeadline else { throw StoreTestFailure.assertion("Retry did not finish") }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        guard let retryReportID = cleanupStore.trashReport?.id else {
+            throw StoreTestFailure.assertion("Expected retry report")
+        }
+        cleanupStore.dismissTrashReport(reportID: firstReportID)
+        try expect(cleanupStore.trashReport?.id == retryReportID,
+                   "A stale report-sheet dismissal must preserve the current result")
+        cleanupStore.dismissTrashReport(reportID: retryReportID)
+        try expect(cleanupStore.cleanupDisplayRestriction(staleEntry) == nil, "The initial display eligibility should allow review")
+        try Data([5, 6]).write(to: staleEntry.url)
+        cleanupStore.toggleCleanupSelection(staleEntry)
+        try expect(cleanupStore.selectedCleanupIDs.isEmpty && cleanupStore.errorMessage != nil
+                   && cleanupStore.cleanupDisplayRestriction(staleEntry) != nil,
+                   "A stale display cache must not allow selection and must explain the live rejection")
+        print("PASS reviewed snapshot validation, partial failures, stale-sheet tokens, duplicate prevention and post-cleanup rescan")
+
+        try expect(cleanupStore.restoreRecords.count == 1, "A verified move must create a durable restore record")
+        let relaunchedStore = StorageStore(homeDirectory: cleanupHome)
+        relaunchedStore.scan(url: cleanupDownloads)
+        try await waitUntilFinished(relaunchedStore)
+        guard let restoreRecord = relaunchedStore.restoreRecords.first else {
+            throw StoreTestFailure.assertion("A new store must load the previous restore history")
+        }
+        relaunchedStore.restore(recordIDs: [restoreRecord.id], acknowledged: false)
+        try expect(!relaunchedStore.isRestoring, "Restoration requires acknowledgement")
+        relaunchedStore.restore(recordIDs: [restoreRecord.id, restoreRecord.id], acknowledged: true)
+        try expect(!relaunchedStore.isRestoring, "Duplicate restore IDs must be rejected")
+        relaunchedStore.restore(recordIDs: [UUID()], acknowledged: true)
+        try expect(!relaunchedStore.isRestoring, "A stale or unknown restore ID must be rejected")
+        let collisionBytes = Data([91, 92, 93])
+        try collisionBytes.write(to: restoreRecord.originalURL)
+        let freshRestoreStore = StorageStore(homeDirectory: cleanupHome)
+        freshRestoreStore.restore(recordIDs: [restoreRecord.id], acknowledged: true)
+        try await waitUntilFinished(freshRestoreStore)
+        try expect(!freshRestoreStore.hasResults && freshRestoreStore.rootURL == cleanupHome,
+                   "Restoration after launch must not start an unsolicited home scan")
+        relaunchedStore.restore(recordIDs: [restoreRecord.id], acknowledged: true)
+        relaunchedStore.scan(url: nested)
+        try expect(relaunchedStore.rootURL == cleanupDownloads, "Restoration must block scan scope changes")
+        try await waitUntilFinished(relaunchedStore)
+        let collisionAfter = try Data(contentsOf: restoreRecord.originalURL)
+        try expect(collisionAfter == collisionBytes && fm.fileExists(atPath: restoreRecord.trashURL.path),
+                   "A collision must preserve both the original-path file and the trashed file")
+        try expect(relaunchedStore.restoreRecords.count == 1 && relaunchedStore.restoreOutcomes.first?.succeeded == false,
+                   "A collision must be reported and stay retryable")
+        try fm.removeItem(at: restoreRecord.originalURL) // Only the conflict created above.
+        relaunchedStore.restore(recordIDs: [restoreRecord.id], acknowledged: true)
+        relaunchedStore.restore(recordIDs: [restoreRecord.id], acknowledged: true)
+        try await waitUntilFinished(relaunchedStore)
+        let restoredBytes = try Data(contentsOf: restoreRecord.originalURL)
+        try expect(restoredBytes == Data(repeating: 1, count: 4096), "Restoration must preserve original contents")
+        try expect(!fm.fileExists(atPath: restoreRecord.trashURL.path)
+                   && relaunchedStore.restoreRecords.isEmpty
+                   && relaunchedStore.restoreOutcomes.count == 1
+                   && relaunchedStore.restoreOutcomes.first?.succeeded == true,
+                   "Successful restoration must remove the record and prevent double submission")
+        try expect(StorageStore(homeDirectory: cleanupHome).restoreRecords.isEmpty,
+                   "Successful restoration must persist history removal across restart")
+        try expect(relaunchedStore.result?.root.fileCount == 3, "Restoration must refresh the scan inventory")
+        print("PASS persistent restore history, acknowledgement, collision retry, scope lock, double submission and rescan")
+
+        let corruptJournalURL = cleanupHome.appendingPathComponent("Library/Application Support/dev.log5.StorageScope/restore-history.json")
+        try Data("invalid history".utf8).write(to: corruptJournalURL)
+        relaunchedStore.prepareTrash([relaunchedStore.largestFiles.first!])
+        guard let blockedPlan = relaunchedStore.pendingTrashPlan else {
+            throw StoreTestFailure.assertion("Expected plan before persistence preflight")
+        }
+        relaunchedStore.confirmTrash(planID: blockedPlan.id, acknowledged: true)
+        try expect(!relaunchedStore.isTrashing && relaunchedStore.restoreHistoryError != nil
+                   && fm.fileExists(atPath: blockedPlan.items[0].entry.url.path),
+                   "Unreadable history must stop deletion before touching a file")
+        let corruptBytes = try Data(contentsOf: corruptJournalURL)
+        try expect(corruptBytes == Data("invalid history".utf8), "Corrupt history must not be silently overwritten")
+        relaunchedStore.cancelTrashConfirmation(planID: blockedPlan.id)
+        print("PASS fail-closed history preflight and corrupt-history preservation")
+        let manyHome = fixture.appendingPathComponent("many-home", isDirectory: true).resolvingSymlinksInPath()
+        let manyDownloads = manyHome.appendingPathComponent("Downloads", isDirectory: true)
+        try fm.createDirectory(at: manyDownloads, withIntermediateDirectories: true)
+        for index in 0..<2_005 {
+            try Data([1]).write(to: manyDownloads.appendingPathComponent("file-\(index).bin"))
+        }
+        let manyStore = StorageStore(homeDirectory: manyHome)
+        manyStore.cleanupSettings.minimumBytes = 1
+        manyStore.scan(url: manyDownloads)
+        try await waitUntilFinished(manyStore)
+        try expect(manyStore.largestFiles.count == 2_000 && manyStore.cleanupEntries.count == 2_005,
+                   "Cleanup candidates must include files outside the largest-2,000 list")
+        manyStore.cleanupSettings.minimumBytes = Int64.max
+        manyStore.cleanupSettings.minimumBytes = 1
+        try await waitUntilFinished(manyStore)
+        try expect(manyStore.cleanupEntries.count == 2_005, "An older background assessment must not replace newer criteria")
+        manyStore.cleanupSettings.minimumBytes = Int64.max
+        manyStore.scan(url: nested)
+        try await waitUntilFinished(manyStore)
+        try expect(manyStore.cleanupEntries.isEmpty && manyStore.result?.root.url.path == nested.path,
+                   "An older assessment must not restore candidates from a previous scan")
+        print("PASS complete candidate inventory and stale background assessment cancellation")
         print("All store tests passed. No files were moved to Trash.")
     }
 }

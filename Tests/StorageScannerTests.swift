@@ -47,6 +47,24 @@ struct StorageScannerTests {
         try expect(!result.wasCancelled, "Normal scan should finish")
         print("PASS allocated totals, hidden entries, recursive aggregation")
 
+        guard let scannedVisible = result.root.children.first(where: { $0.url == visible }) else {
+            throw TestFailure.assertion("Visible metadata fixture is absent")
+        }
+        var visibleStat = stat()
+        try expect(lstat(visible.path, &visibleStat) == 0, "Cannot inspect metadata fixture")
+        try expect(scannedVisible.snapshot == FileSnapshot(metadata: visibleStat), "Scanner must retain the original identity and timestamps")
+        try expect(scannedVisible.snapshot?.isRegularFile == true && scannedVisible.snapshot?.linkCount == 1,
+                   "Regular files need a complete snapshot")
+        try expect(scannedVisible.accessedAt != nil && scannedVisible.createdAt != nil,
+                   "Access and creation timestamps should be available for a local file")
+        let captured = FileSnapshot(metadata: visibleStat)
+        visibleStat.st_atimespec.tv_sec += 1
+        try expect(captured == FileSnapshot(metadata: visibleStat), "Preview access alone must not invalidate a file snapshot")
+        visibleStat.st_mtimespec.tv_nsec = (visibleStat.st_mtimespec.tv_nsec + 1) % 1_000_000_000
+        try expect(captured != FileSnapshot(metadata: visibleStat), "Nanosecond modification changes must invalidate a snapshot")
+        try expect(result.root.snapshot?.isRegularFile == false, "Directories must not be reported as regular files")
+        print("PASS access/creation dates and exact destructive-operation snapshots")
+
         let hardlink = fixture.appendingPathComponent("hardlink.bin")
         try expect(link(visible.path, hardlink.path) == 0, "Could not create hardlink fixture")
         let withHardlink = await StorageScanner.scan(url: fixture) { _ in }
@@ -56,6 +74,7 @@ struct StorageScannerTests {
         try expect(withHardlink.root.fileCount == 4, "Both hardlink names should remain visible")
         let linkedEntries = withHardlink.root.children.filter { $0.name == "visible.bin" || $0.name == "hardlink.bin" }
         try expect(linkedEntries.filter { $0.allocatedSize == 0 }.count == 1, "One duplicate allocation must be zero")
+        try expect(linkedEntries.allSatisfy { $0.snapshot?.linkCount == 2 }, "Hardlink counts must be retained for cleanup protection")
         print("PASS hardlink allocation deduplication")
 
         let loop = subdirectory.appendingPathComponent("loop")
@@ -64,6 +83,7 @@ struct StorageScannerTests {
         let scannedLink = flatten(withSymlink.root).first { $0.url == loop }
         try expect(scannedLink?.isSymbolicLink == true, "Symlink must be marked")
         try expect(scannedLink?.children.isEmpty == true, "Directory symlink must not be traversed")
+        try expect(scannedLink?.snapshot?.isRegularFile == false, "Symlinks must not get regular-file identity")
         try expect(withSymlink.root.fileCount == 5, "Symlink loop must not multiply entries")
         let rootLink = await StorageScanner.scan(url: loop) { _ in }
         try expect(rootLink.root.isSymbolicLink && rootLink.root.children.isEmpty, "A symlink selected as root must not be followed")
@@ -83,6 +103,8 @@ struct StorageScannerTests {
 
         let absent = await StorageScanner.scan(url: fixture.appendingPathComponent("missing")) { _ in }
         try expect(!absent.root.isAccessible && absent.issues.count == 1, "Missing roots must report a readable error")
+        try expect(absent.root.snapshot == nil && absent.root.accessedAt == nil && absent.root.createdAt == nil,
+                   "Missing metadata must remain absent rather than inventing timestamps")
         try expect(absent.issues.first?.kind == .other, "Missing paths must not be classified as permission denials")
         let legacyIssue = ScanIssue(id: "legacy", path: fixture.path, message: "An ordinary issue")
         try expect(legacyIssue.kind == .other, "Existing issue initializers must default to the ordinary issue kind")

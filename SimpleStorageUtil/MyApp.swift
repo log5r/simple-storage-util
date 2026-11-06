@@ -15,10 +15,14 @@ struct StorageScopeApp: App {
             CommandGroup(replacing: .newItem) {
                 Button("フォルダを選択…") { store.chooseFolder() }
                     .keyboardShortcut("o")
-                    .disabled(store.isScanning)
+                    .disabled(store.isScanning || store.isTrashing || store.isRestoring || store.pendingTrashPlan != nil)
                 Button("再スキャン") { store.scan() }
                     .keyboardShortcut("r")
-                    .disabled(store.isScanning)
+                    .disabled(store.isScanning || store.isTrashing || store.isRestoring || store.pendingTrashPlan != nil)
+            }
+            CommandGroup(after: .newItem) {
+                Button("移動したファイルを復元…") { store.showRestoreHistory = true }
+                    .disabled(store.isTrashing || store.isRestoring || store.pendingTrashPlan != nil || store.trashReport != nil)
             }
             CommandGroup(after: .toolbar) {
                 Button("上のフォルダへ移動") { store.goBack() }
@@ -36,11 +40,11 @@ struct StorageScopeApp: App {
             }
             CommandMenu("スキャン") {
                 Button("ホームフォルダをスキャン") { store.scan(url: FileManager.default.homeDirectoryForCurrentUser) }
-                    .disabled(store.isScanning)
+                    .disabled(store.isScanning || store.isTrashing || store.isRestoring || store.pendingTrashPlan != nil)
                 Button("Macのデータボリュームをスキャン") {
                     store.requestFullDiskScan()
                 }
-                .disabled(store.isScanning)
+                .disabled(store.isScanning || store.isTrashing || store.isRestoring || store.pendingTrashPlan != nil)
                 Divider()
                 Button("アクセスを許可する方法…") { store.presentAccessGuide() }
                 Divider()

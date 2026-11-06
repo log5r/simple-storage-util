@@ -7,6 +7,8 @@ struct ContentView: View {
     @State private var showingAbout = false
     @State private var didHandleLaunch = false
     @State private var accessGuideAfterDismiss = false
+    @State private var trashConfirmationIsPresented = false
+    @State private var trashReportIsPresented = false
 
     var body: some View {
         NavigationSplitView {
@@ -26,6 +28,19 @@ struct ContentView: View {
         .sheet(isPresented: $store.showIssues, onDismiss: showPendingAccessGuide) { issuesSheet }
         .sheet(isPresented: $showingAbout, onDismiss: showPendingAccessGuide) { informationSheet }
         .sheet(isPresented: $store.showAccessGuide) { AccessGuideView(store: store) }
+        .sheet(item: trashConfirmationBinding,
+               onDismiss: { trashConfirmationIsPresented = false }) { plan in
+            TrashConfirmationView(store: store, plan: plan).id(plan.id)
+                .onAppear { trashConfirmationIsPresented = true }
+        }
+        .sheet(item: trashReportBinding, onDismiss: { trashReportIsPresented = false }) { report in
+            TrashReportView(store: store, report: report)
+                .onAppear { trashReportIsPresented = true }
+        }
+        .sheet(isPresented: restoreHistoryBinding) {
+            RestoreHistoryView(store: store)
+                .interactiveDismissDisabled(store.isRestoring)
+        }
         .onChange(of: store.showAccessGuide) { _, isPresented in
             if isPresented && (showingAbout || store.showIssues) {
                 store.showAccessGuide = false
@@ -49,6 +64,37 @@ struct ContentView: View {
         }
     }
 
+    // Each presentation owns its original token. A late dismissal from another
+    // window must not dismiss a newer confirmation or result in the shared store.
+    private var trashConfirmationBinding: Binding<TrashPlan?> {
+        let planID = store.pendingTrashPlan?.id
+        return Binding(get: {
+            store.pendingTrashPlan?.id == planID ? store.pendingTrashPlan : nil
+        }, set: { value in
+            if value == nil, let planID { store.cancelTrashConfirmation(planID: planID) }
+        })
+    }
+
+    private var trashReportBinding: Binding<TrashReport?> {
+        let reportID = store.trashReport?.id
+        return Binding(get: {
+            guard !trashConfirmationIsPresented, store.trashReport?.id == reportID else { return nil }
+            return store.trashReport
+        }, set: { value in
+            if value == nil, let reportID { store.dismissTrashReport(reportID: reportID) }
+        })
+    }
+
+    private var restoreHistoryBinding: Binding<Bool> {
+        Binding(get: {
+            store.showRestoreHistory && !trashConfirmationIsPresented && !trashReportIsPresented
+                && store.pendingTrashPlan == nil && store.trashReport == nil
+                && !showingAbout && !store.showIssues && !store.showAccessGuide
+        }, set: { value in
+            if !store.isRestoring { store.showRestoreHistory = value }
+        })
+    }
+
     @ToolbarContentBuilder
     private var windowToolbar: some ToolbarContent {
         ToolbarItem(placement: .navigation) {
@@ -60,7 +106,7 @@ struct ContentView: View {
         }
         ToolbarItemGroup(placement: .primaryAction) {
             Button { store.chooseFolder() } label: { Label("フォルダを選択", systemImage: "folder.badge.plus") }
-                .help("フォルダを選択（⌘O）").disabled(store.isScanning)
+                .help("フォルダを選択（⌘O）").disabled(scanActionsDisabled)
             if store.isScanning {
                 Button { store.cancelScan() } label: { Label("停止", systemImage: "stop.fill") }
                     .help("スキャンを停止（⌘.）")
@@ -68,6 +114,7 @@ struct ContentView: View {
             } else {
                 Button { store.scan() } label: { Label(store.result == nil ? "スキャン開始" : "再スキャン", systemImage: "arrow.clockwise") }
                     .help("スキャン（⌘R）")
+                    .disabled(scanActionsDisabled)
             }
         }
         ToolbarItem(placement: .automatic) {
@@ -101,7 +148,13 @@ struct ContentView: View {
                     Label("別のフォルダ…", systemImage: "folder")
                 }
             }
-            .disabled(store.isScanning)
+            .disabled(scanActionsDisabled)
+            Section("ファイルを戻す") {
+                Button { store.showRestoreHistory = true } label: {
+                    Label("移動したファイルを復元…", systemImage: "arrow.uturn.backward")
+                }
+                .disabled(store.isTrashing || store.isRestoring || store.pendingTrashPlan != nil || store.trashReport != nil)
+            }
             Section("アクセスとヘルプ") {
                 Button { store.presentAccessGuide() } label: {
                     Label("アクセスを許可…", systemImage: "lock.shield")
@@ -119,13 +172,29 @@ struct ContentView: View {
     private var mainContent: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                Text(store.route == .systemData ? "Library、キャッシュ、開発データの内訳を、実際のフォルダから確認します。" : store.route == .largeFiles ? "スキャンした範囲の上位2,000ファイルを、ディスク上のサイズ順に表示します。" : "フォルダとファイルのサイズを調べ、容量の使い道を確認します。")
+                Text(routeDescription)
                     .foregroundStyle(.secondary)
                 volumeSummary
                 if store.isScanning { scanProgress }
+                if store.isTrashing {
+                    HStack(spacing: 12) {
+                        ProgressView().controlSize(.small)
+                        Text("ゴミ箱へ移動中… \(store.trashProgress.formatted()) 件処理済み")
+                    }
+                }
+                if store.isRestoring {
+                    HStack(spacing: 12) {
+                        ProgressView().controlSize(.small)
+                        Text("元の場所へ復元中… \(store.restoreProgress.formatted()) 件処理済み")
+                    }
+                }
                 if let result = store.result {
                     if !result.issues.isEmpty || result.wasCancelled { partialNotice }
-                    resultsContent
+                    if store.route == .cleanup {
+                        CleanupView(store: store)
+                    } else {
+                        resultsContent
+                    }
                 } else if !store.isScanning {
                     welcomeContent
                 }
@@ -138,6 +207,19 @@ struct ContentView: View {
                 statusBar
             }
             .background(.bar)
+        }
+    }
+
+    private var scanActionsDisabled: Bool {
+        store.isScanning || store.isTrashing || store.isRestoring || store.pendingTrashPlan != nil
+    }
+
+    private var routeDescription: String {
+        switch store.route {
+        case .overview: return "フォルダとファイルのサイズを調べ、容量の使い道を確認します。"
+        case .largeFiles: return "スキャンした範囲の上位2,000ファイルを、ディスク上のサイズ順に表示します。"
+        case .systemData: return "Library、キャッシュ、開発データの内訳を、実際のフォルダから確認します。"
+        case .cleanup: return "利用の記録・サイズ・保存場所から、内容を確認したいファイルを探します。候補は不要と断定したものではありません。"
         }
     }
 
@@ -284,13 +366,27 @@ struct ContentView: View {
                 LabeledContent("ディスク上", value: spaceString(entry.allocatedSize))
                 LabeledContent("論理サイズ", value: spaceString(entry.logicalSize))
                 if entry.isDirectory { LabeledContent("ファイル数", value: entry.fileCount.formatted()) }
-                if let date = entry.modifiedAt { LabeledContent("更新日", value: date.formatted(.dateTime.year().month().day())) }
+                LabeledContent("最終アクセス", value: entry.accessedAt.map { $0.formatted(.dateTime.year().month().day().hour().minute()) } ?? "不明")
+                LabeledContent("更新日時", value: entry.modifiedAt.map { $0.formatted(.dateTime.year().month().day().hour().minute()) } ?? "不明")
+                LabeledContent("作成日時", value: entry.createdAt.map { $0.formatted(.dateTime.year().month().day().hour().minute()) } ?? "不明")
                 if !entry.isAccessible { LabeledContent("アクセス", value: "制限あり") }
             } header: {
                 Text("インスペクタ")
             }
             Section("保存場所") {
                 Text(entry.url.path).font(.callout.monospaced()).textSelection(.enabled)
+            }
+            if let assessment = store.cleanupAssessment(for: entry) {
+                Section("整理候補の理由") {
+                    ForEach(assessment.reasons, id: \.self) { Text($0) }
+                    ForEach(assessment.cautions, id: \.self) { caution in
+                        Label(caution, systemImage: "info.circle").foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Section {
+                Text("最終アクセス日時は利用実態を完全には表しません。古さやサイズだけで不要とは判断できません。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section {
                 if entry.isDirectory && !entry.isSymbolicLink {
@@ -371,7 +467,7 @@ struct ContentView: View {
                     Text("一部のLibraryや他のアプリのデータには、macOSのフルディスクアクセスが必要です。許可後はアプリを再起動して再スキャンしてください。保護された領域の制限は解除しません。")
                 }
                 Section("内容を確かめてから整理") {
-                    Text("システムやアプリの重要なデータはFinderでの確認を案内します。アプリからの整理はユーザーファイルなどに限定し、確認後にゴミ箱へ移動します。自動削除や完全削除はありません。")
+                    Text("「整理候補」で日時・サイズ・場所に応じた理由を確認し、必要なファイルを残してください。チェックした通常ファイルだけを、対象一覧の確認後にゴミ箱へ移動します。フォルダ・リンク・アプリの管理データなどは保護します。移動前にファイルの変更を再確認し、結果を項目別に表示します。記録されたファイルは「移動したファイルを復元…」から元の場所へ戻せます。同名の項目は上書きしません。自動削除や完全削除はありません。")
                 }
             }
             .formStyle(.grouped)

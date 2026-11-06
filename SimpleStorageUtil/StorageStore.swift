@@ -2,15 +2,16 @@ import AppKit
 import Combine
 import Foundation
 
-/// The three ways to explore a scan. All figures come from the same file inventory.
+/// All routes use the same point-in-time file inventory.
 enum StorageRoute: String, CaseIterable, Identifiable {
-    case overview, largeFiles, systemData
+    case overview, largeFiles, cleanup, systemData
 
     var id: String { rawValue }
     var title: String {
         switch self {
         case .overview: return "ストレージを探索"
         case .largeFiles: return "大きなファイル"
+        case .cleanup: return "整理候補"
         case .systemData: return "システムデータの内訳"
         }
     }
@@ -18,15 +19,61 @@ enum StorageRoute: String, CaseIterable, Identifiable {
         switch self {
         case .overview: return "square.grid.2x2"
         case .largeFiles: return "doc.text.magnifyingglass"
+        case .cleanup: return "checklist"
         case .systemData: return "shippingbox"
         }
     }
+}
+
+struct TrashOutcome: Identifiable {
+    let id: String
+    let name: String
+    let path: String
+    let trashURL: URL?
+    let message: String?
+}
+
+struct TrashReport: Identifiable {
+    let id = UUID()
+    let outcomes: [TrashOutcome]
+    var successCount: Int { outcomes.filter { $0.trashURL != nil }.count }
+    var failureCount: Int { outcomes.count - successCount }
+}
+
+struct RestoreOutcome: Identifiable {
+    let id: UUID
+    let originalURL: URL
+    let succeeded: Bool
+    let message: String
+}
+
+private struct CleanupIndex: Sendable {
+    let entries: [StorageEntry]
+    let assessments: [String: CleanupAssessment]
+
+    static func build(files: [StorageEntry], settings: CleanupSettings, now: Date, home: URL) -> CleanupIndex {
+        var entries: [StorageEntry] = []
+        var assessments: [String: CleanupAssessment] = [:]
+        for entry in files {
+            if Task.isCancelled { break }
+            if let assessment = CleanupPolicy.assess(entry, settings: settings, now: now, homeDirectory: home) {
+                entries.append(entry)
+                assessments[entry.id] = assessment
+            }
+        }
+        return CleanupIndex(entries: entries, assessments: assessments)
+    }
+}
+
+private struct CleanupDisplayEligibility {
+    let reason: String?
 }
 
 private struct IndexedScan: Sendable {
     let result: ScanResult
     let entries: [String: StorageEntry]
     let largestFiles: [StorageEntry]
+    let allFiles: [StorageEntry]
     let systemData: [StorageEntry]
 
     static func build(_ result: ScanResult) -> IndexedScan {
@@ -54,6 +101,7 @@ private struct IndexedScan: Sendable {
         }
         return IndexedScan(result: result, entries: entries,
                            largestFiles: Array(files.prefix(2_000)),
+                           allFiles: files,
                            systemData: distinct.sorted(by: sizeOrder))
     }
 
@@ -95,14 +143,23 @@ final class StorageStore: ObservableObject {
     @Published private(set) var isScanning = false
     @Published private(set) var isCancelling = false
     @Published private(set) var isTrashing = false
+    @Published private(set) var isRestoring = false
     @Published var selectedEntryID: String?
     @Published var currentDirectoryID: String?
-    @Published var searchText = ""
+    @Published var searchText = "" {
+        didSet {
+            if oldValue != searchText {
+                clearCleanupSelection()
+                refreshVisibleCleanupEntries()
+            }
+        }
+    }
     @Published var route: StorageRoute = .overview {
         didSet {
             if oldValue != route {
                 selectedEntryID = nil
                 searchText = ""
+                clearCleanupSelection()
             }
         }
     }
@@ -113,17 +170,72 @@ final class StorageStore: ObservableObject {
     @Published private(set) var accessGuideForFullDiskScan = false
     @Published private(set) var largestFiles: [StorageEntry] = []
     @Published private(set) var systemDataEntries: [StorageEntry] = []
+    @Published var cleanupSettings = CleanupSettings() {
+        didSet {
+            guard oldValue != cleanupSettings else { return }
+            clearCleanupSelection()
+            rebuildCleanupCandidates()
+        }
+    }
+    @Published var cleanupFilter: CleanupFilter = .all {
+        didSet {
+            if oldValue != cleanupFilter {
+                clearCleanupSelection()
+                refreshVisibleCleanupEntries()
+            }
+        }
+    }
+    @Published private(set) var cleanupEntries: [StorageEntry] = []
+    @Published private(set) var visibleCleanupEntries: [StorageEntry] = []
+    @Published private(set) var isEvaluatingCleanup = false
+    @Published private(set) var selectedCleanupIDs = Set<String>()
+    @Published private(set) var pendingTrashPlan: TrashPlan?
+    @Published private(set) var trashReport: TrashReport?
+    @Published private(set) var trashProgress = 0
+    @Published var showRestoreHistory = false
+    @Published private(set) var restoreRecords: [RestoreRecord] = []
+    @Published private(set) var restoreOutcomes: [RestoreOutcome] = []
+    @Published private(set) var restoreProgress = 0
+    @Published private(set) var restoreHistoryError: String?
 
     private var entryIndex: [String: StorageEntry] = [:]
+    private var allFiles: [StorageEntry] = []
+    private var cleanupAssessments: [String: CleanupAssessment] = [:]
+    private var cleanupDisplayEligibility: [String: CleanupDisplayEligibility] = [:]
+    private var cleanupTask: Task<CleanupIndex, Never>?
+    private var cleanupID = UUID()
+    private let homeDirectory: URL
+    private let restoreJournal: RestoreJournal
+    private var unsavedRestoreRecords: [UUID: RestoreRecord] = [:]
+    private var restoredRecordIDs = Set<UUID>()
+    /// Used only to simulate OS results in state tests. Production uses TrashExecutor.
+    private let recycle: (@MainActor (URL) async -> TrashRecycleResult)?
     private var scanTask: Task<IndexedScan, Never>?
     private var scanID = UUID()
     private var hasAutomaticallyPresentedAccessGuide = false
 
-    init() {
+    init(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+         recycle: (@MainActor (URL) async -> TrashRecycleResult)? = nil,
+         restoreJournalURL: URL? = nil) {
+        self.homeDirectory = homeDirectory
+        self.recycle = recycle
+        self.restoreJournal = RestoreJournal(url: restoreJournalURL ?? homeDirectory
+            .appendingPathComponent("Library/Application Support", isDirectory: true)
+            .appendingPathComponent(Bundle.main.bundleIdentifier ?? "dev.log5.StorageScope", isDirectory: true)
+            .appendingPathComponent("restore-history.json"))
+        do {
+            restoreRecords = try restoreJournal.load()
+        } catch {
+            restoreHistoryError = "復元履歴を読み込めませんでした。履歴を保護するため、ゴミ箱への移動は停止しています。\n\(error.localizedDescription)"
+        }
+        rootURL = homeDirectory
         volume = VolumeInfo.read(at: rootURL)
     }
 
-    deinit { scanTask?.cancel() }
+    deinit {
+        scanTask?.cancel()
+        cleanupTask?.cancel()
+    }
 
     var selectedEntry: StorageEntry? {
         selectedEntryID.flatMap { entryIndex[$0] }
@@ -151,6 +263,7 @@ final class StorageStore: ObservableObject {
         switch route {
         case .overview: entries = currentDirectory?.children ?? []
         case .largeFiles: entries = largestFiles
+        case .cleanup: return visibleCleanupEntries
         case .systemData: entries = systemDataEntries
         }
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -171,17 +284,27 @@ final class StorageStore: ObservableObject {
     var permissionIssues: [ScanIssue] { result?.issues.filter { $0.kind == .permissionDenied } ?? [] }
 
     func scan(url: URL? = nil) {
+        guard !isTrashing, !isRestoring, pendingTrashPlan == nil else { return }
         scanTask?.cancel()
+        cleanupTask?.cancel()
+        cleanupID = UUID()
+        isEvaluatingCleanup = false
+        cleanupDisplayEligibility = [:]
         let destination = Self.scanDestination(for: url ?? rootURL)
         let changedRoot = destination.path != rootURL.path
         rootURL = destination
         volume = VolumeInfo.read(at: destination)
         selectedEntryID = nil
+        clearCleanupSelection()
         if changedRoot {
             result = nil
             entryIndex.removeAll()
             largestFiles = []
             systemDataEntries = []
+            allFiles = []
+            cleanupEntries = []
+            visibleCleanupEntries = []
+            cleanupAssessments = [:]
             currentDirectoryID = nil
             searchText = ""
         }
@@ -209,7 +332,9 @@ final class StorageStore: ObservableObject {
             self.entryIndex = indexed.entries
             self.largestFiles = indexed.largestFiles
             self.systemDataEntries = indexed.systemData
+            self.allFiles = indexed.allFiles
             self.result = indexed.result
+            self.rebuildCleanupCandidates()
             if self.currentDirectoryID.flatMap({ indexed.entries[$0] }) == nil {
                 self.currentDirectoryID = indexed.result.root.id
             }
@@ -218,7 +343,7 @@ final class StorageStore: ObservableObject {
             self.isCancelling = false
             self.scanTask = nil
             if !self.permissionIssues.isEmpty, !self.hasAutomaticallyPresentedAccessGuide,
-               !self.showIssues, !self.showAccessGuide {
+               !self.showIssues, !self.showAccessGuide, !self.showRestoreHistory, self.trashReport == nil {
                 self.hasAutomaticallyPresentedAccessGuide = true
                 self.presentAccessGuide()
             }
@@ -247,6 +372,7 @@ final class StorageStore: ObservableObject {
     }
 
     func requestFolderAccess(for proposedURL: URL? = nil) {
+        guard !isTrashing, !isRestoring, pendingTrashPlan == nil else { return }
         let panel = NSOpenPanel()
         panel.title = "フォルダへのアクセスを許可"
         panel.prompt = "選択して分析"
@@ -273,6 +399,7 @@ final class StorageStore: ObservableObject {
     }
 
     func requestFullDiskScan() {
+        guard !isTrashing, !isRestoring, pendingTrashPlan == nil else { return }
         accessGuideForFullDiskScan = true
         showAccessGuide = true
     }
@@ -335,111 +462,295 @@ final class StorageStore: ObservableObject {
         errorMessage = "システム設定を開けませんでした。Appleメニューから「システム設定」→「プライバシーとセキュリティ」→「フルディスクアクセス」を開いてください。"
     }
 
+    private func refreshVisibleCleanupEntries() {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        visibleCleanupEntries = cleanupEntries.filter { entry in
+            guard cleanupAssessments[entry.id]?.matches(filter: cleanupFilter) == true else { return false }
+            return query.isEmpty || entry.name.localizedCaseInsensitiveContains(query)
+                || entry.url.path.localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    var selectedCleanupBytes: Int64 {
+        selectedCleanupIDs.reduce(0) { $0 + (entryIndex[$1]?.allocatedSize ?? 0) }
+    }
+
+    func cleanupAssessment(for entry: StorageEntry) -> CleanupAssessment? {
+        cleanupAssessments[entry.id]
+    }
+
+    private func rebuildCleanupCandidates() {
+        cleanupTask?.cancel()
+        let identifier = UUID()
+        cleanupID = identifier
+        cleanupAssessments = [:]
+        cleanupDisplayEligibility = [:]
+        cleanupEntries = []
+        visibleCleanupEntries = []
+        guard !allFiles.isEmpty else {
+            isEvaluatingCleanup = false
+            return
+        }
+        isEvaluatingCleanup = true
+        let now = result?.finishedAt ?? Date()
+        let files = allFiles
+        let settings = cleanupSettings
+        let home = homeDirectory
+        let worker = Task.detached(priority: .userInitiated) {
+            CleanupIndex.build(files: files, settings: settings, now: now, home: home)
+        }
+        cleanupTask = worker
+        Task { [weak self] in
+            let index = await worker.value
+            guard let self, self.cleanupID == identifier else { return }
+            self.cleanupAssessments = index.assessments
+            self.cleanupEntries = index.entries
+            self.refreshVisibleCleanupEntries()
+            self.isEvaluatingCleanup = false
+            self.cleanupTask = nil
+        }
+    }
+
+    func clearCleanupSelection() {
+        selectedCleanupIDs.removeAll()
+        // A changed scope must never retain an old confirmation.
+        pendingTrashPlan = nil
+    }
+
+    func toggleCleanupSelection(_ entry: StorageEntry) {
+        guard !isTrashing, !isRestoring, !isScanning, !isEvaluatingCleanup, pendingTrashPlan == nil else { return }
+        if selectedCleanupIDs.contains(entry.id) {
+            selectedCleanupIDs.remove(entry.id)
+        } else if cleanupAssessments[entry.id]?.matches(filter: cleanupFilter) == true,
+                  visibleCleanupEntries.contains(where: { $0.id == entry.id }) {
+            if let reason = trashRestriction(entry) {
+                cleanupDisplayEligibility[entry.id] = CleanupDisplayEligibility(reason: reason)
+                errorMessage = reason
+            } else {
+                selectedCleanupIDs.insert(entry.id)
+            }
+        }
+    }
+
     func canTrash(_ entry: StorageEntry) -> Bool { trashRestriction(entry) == nil }
+
+    /// Rendering may reuse this result; every action still checks live metadata.
+    func cleanupDisplayRestriction(_ entry: StorageEntry) -> String? {
+        if isScanning || isTrashing || isRestoring { return trashRestriction(entry) }
+        if let cached = cleanupDisplayEligibility[entry.id] { return cached.reason }
+        let reason = trashRestriction(entry)
+        cleanupDisplayEligibility[entry.id] = CleanupDisplayEligibility(reason: reason)
+        return reason
+    }
 
     func trashRestriction(_ entry: StorageEntry) -> String? {
         if isTrashing { return "ゴミ箱への移動が完了するまでお待ちください。" }
+        if isRestoring { return "復元が完了するまでお待ちください。" }
         if isScanning { return "分析の完了後に操作できます。" }
-        if entry.id == result?.root.id { return "分析対象のフォルダ自体は移動できません。" }
-        if !entry.isAccessible { return "アクセスできない項目は移動できません。Finderで確認してください。" }
-        if entry.isSymbolicLink { return "リンクはFinderで確認してください。" }
-        return Self.pathTrashRestriction(entry.url)
+        return TrashSafety.restriction(entry, scanRoot: result?.root.url, homeDirectory: homeDirectory)
     }
 
-    /// Deliberately narrow: cleanup is available for personal content and user caches/logs.
-    /// System folders and application databases are always reviewed in Finder.
     nonisolated static func pathTrashRestriction(_ url: URL,
                                                  homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) -> String? {
-        let normalized = url.standardizedFileURL
-        let canonical = normalized.resolvingSymlinksInPath()
-        let dataPrefix = "/System/Volumes/Data"
-        // Foundation resolves APFS firmlinks to the shorter /Users spelling.
-        // Permit exactly that alias, with matching inode/device, not arbitrary links.
-        let isVerifiedDataAlias = normalized.path.hasPrefix(dataPrefix + "/")
-            && canonical.path == String(normalized.path.dropFirst(dataPrefix.count))
-            && fileIdentity(at: normalized) != nil
-            && fileIdentity(at: normalized) == fileIdentity(at: canonical)
-        guard canonical.path == normalized.path || isVerifiedDataAlias else {
-            return "リンクを含む場所はFinderで確認してください。"
-        }
-        let home = homeDirectory.standardizedFileURL
-        var homes = [home]
-        // A whole-disk scan uses the Data mount's spelling of the same home.
-        // Accept that spelling only after verifying the actual directory identity.
-        if !home.path.hasPrefix("/System/Volumes/Data/") {
-            let dataHome = URL(fileURLWithPath: "/System/Volumes/Data" + home.path, isDirectory: true)
-            if let identity = fileIdentity(at: home), identity == fileIdentity(at: dataHome) {
-                homes.append(dataHome)
-            }
-        }
-        let allowedRoots = ["Desktop", "Documents", "Downloads", "Movies", "Music", "Pictures", "Library/Caches", "Library/Logs"]
-        let allowed = homes.contains { directory in
-            allowedRoots.contains { normalized.path.hasPrefix(directory.appendingPathComponent($0).path + "/") }
-        }
-        guard allowed else {
-            return "保護された場所です。内容を確認するにはFinderで表示してください。"
-        }
-        do {
-            let values = try normalized.resourceValues(forKeys: [.isSymbolicLinkKey, .isUbiquitousItemKey])
-            if values.isSymbolicLink == true { return "リンクはFinderで確認してください。" }
-            if values.isUbiquitousItem == true {
-                return "iCloudの項目はほかのデバイスにも影響するため、Finderで整理してください。"
-            }
-            guard FileManager.default.fileExists(atPath: normalized.path) else {
-                return "この項目は見つかりません。もう一度分析してください。"
-            }
-        } catch {
-            return "この項目の状態を確認できません。もう一度分析してください。"
-        }
-        return nil
-    }
-
-    private nonisolated static func fileIdentity(at url: URL) -> String? {
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let device = attributes[.systemNumber] as? NSNumber,
-              let inode = attributes[.systemFileNumber] as? NSNumber else { return nil }
-        return "\(device):\(inode)"
+        TrashSafety.pathRestriction(url, homeDirectory: homeDirectory)
     }
 
     func trashSelected() {
         guard let entry = selectedEntry else { return }
-        if let reason = trashRestriction(entry) {
-            errorMessage = reason
+        prepareTrash([entry])
+    }
+
+    func prepareCleanupTrash() {
+        prepareTrash(selectedCleanupIDs.compactMap { entryIndex[$0] }
+            .sorted { $0.url.path.localizedStandardCompare($1.url.path) == .orderedAscending })
+    }
+
+    func prepareTrash(_ entries: [StorageEntry]) {
+        guard !isScanning, !isTrashing, !isRestoring, pendingTrashPlan == nil, let result else { return }
+        guard !entries.isEmpty else { return }
+        guard entries.allSatisfy({ entryIndex[$0.id] != nil }) else {
+            errorMessage = "現在の解析にない項目が含まれています。もう一度分析してください。"
             return
         }
-        guard let originalIdentity = Self.fileIdentity(at: entry.url) else {
-            errorMessage = "この項目の状態を確認できません。もう一度分析してください。"
+        do {
+            pendingTrashPlan = try TrashSafety.prepare(entries, scanRoot: result.root.url,
+                                                       homeDirectory: homeDirectory)
+            errorMessage = nil
+        } catch {
+            cleanupDisplayEligibility = [:]
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func cancelTrashConfirmation(planID: UUID) {
+        guard pendingTrashPlan?.id == planID else { return }
+        pendingTrashPlan = nil
+    }
+
+    func confirmTrash(planID: UUID, acknowledged: Bool) {
+        guard acknowledged, !isScanning, !isTrashing, !isRestoring, let plan = pendingTrashPlan,
+              plan.id == planID,
+              let scanRoot = result?.root.url else { return }
+        let journalLock: RestoreJournalLock
+        do {
+            journalLock = try restoreJournal.acquireLock()
+            try reloadRestoreHistory()
+            // Establish durable storage before allowing any file to leave its path.
+            try persistRestoreHistory()
+        } catch {
+            restoreHistoryError = "復元履歴を保存できないため、ゴミ箱への移動を中止しました。\n\(error.localizedDescription)"
+            errorMessage = restoreHistoryError
             return
         }
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "「\(entry.name)」をゴミ箱に移動しますか？"
-        alert.informativeText = "\(entry.url.path)\n\n使用中のアプリを閉じ、不要な項目であることを確認してください。空き容量が増えるのはゴミ箱を空にした後です。"
-        alert.addButton(withTitle: "ゴミ箱に移動")
-        alert.addButton(withTitle: "キャンセル")
-        alert.buttons[1].keyEquivalent = "\u{1b}"
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        // Recheck after the modal: the item or one of its parents may have changed.
-        if let reason = trashRestriction(entry) {
-            errorMessage = reason
-            return
-        }
-        guard Self.fileIdentity(at: entry.url) == originalIdentity else {
-            errorMessage = "確認中に項目が変更されました。もう一度分析してください。"
-            return
-        }
+        // Copy the reviewed plan before dismissing the sheet or changing selection.
+        pendingTrashPlan = nil
+        selectedCleanupIDs.removeAll()
+        selectedEntryID = nil
         isTrashing = true
-        NSWorkspace.shared.recycle([entry.url]) { [weak self] _, error in
-            guard let self else { return }
-            Task { @MainActor in
-                self.isTrashing = false
-                if let error {
-                    self.errorMessage = "ゴミ箱へ移動できませんでした。\n\(error.localizedDescription)"
-                } else {
-                    self.selectedEntryID = nil
-                    self.scan()
+        trashProgress = 0
+        Task {
+            defer { withExtendedLifetime(journalLock) {} }
+            var outcomes: [TrashOutcome] = []
+            var persistenceFailure: String?
+            for item in plan.items {
+                let entry = item.entry
+                if let persistenceFailure {
+                    outcomes.append(TrashOutcome(id: entry.id, name: entry.name, path: entry.url.path,
+                                                 trashURL: nil, message: persistenceFailure))
+                    trashProgress += 1
+                    continue
                 }
+                let outcome: TrashRecycleResult
+                if let recycle {
+                    if let reason = TrashSafety.validate(item, scanRoot: scanRoot, homeDirectory: homeDirectory) {
+                        outcome = TrashRecycleResult(trashURL: nil, message: reason)
+                    } else {
+                        outcome = await recycle(entry.url)
+                    }
+                } else {
+                    let home = homeDirectory
+                    outcome = await Task.detached(priority: .userInitiated) {
+                        TrashExecutor.execute(item, scanRoot: scanRoot, homeDirectory: home)
+                    }.value
+                }
+                var message = outcome.message
+                if let trashURL = outcome.trashURL {
+                    do {
+                        // Test recyclers move within a private fixture. Production
+                        // captures this record inside the synchronous worker.
+                        let record = try outcome.restoreRecord ?? RestoreSafety.makeRecord(item: item, trashURL: trashURL)
+                        unsavedRestoreRecords[record.id] = record
+                        restoreRecords.insert(record, at: 0)
+                        try persistRestoreHistory()
+                    } catch {
+                        let warning = "ゴミ箱へ移動しましたが、復元履歴を保存・確認できませんでした。\n\(error.localizedDescription)"
+                        message = warning
+                        restoreHistoryError = warning + "\nこの画面を閉じる前に状態を確認してください。"
+                        persistenceFailure = "復元履歴の保存・確認に失敗したため、残りの移動を中止しました。"
+                    }
+                }
+                outcomes.append(TrashOutcome(id: entry.id, name: entry.name, path: entry.url.path,
+                                             trashURL: outcome.trashURL, message: message))
+                trashProgress += 1
             }
+            trashReport = TrashReport(outcomes: outcomes)
+            isTrashing = false
+            // Even a failed operation can have moved some files. Always discard
+            // the stale inventory and refresh from the filesystem.
+            rescanAfterFileOperation()
         }
+    }
+
+    /// UUIDs identify the exact records reviewed by the sheet. Unknown or duplicate
+    /// IDs fail the entire request, and a second submission cannot start a worker.
+    func restore(recordIDs: [UUID], acknowledged: Bool) {
+        guard acknowledged, !isTrashing, !isRestoring, !isScanning,
+              pendingTrashPlan == nil, !recordIDs.isEmpty else { return }
+        let reviewedRecords = recordIDs.compactMap { id in restoreRecords.first { $0.id == id } }
+        let journalLock: RestoreJournalLock
+        let records: [RestoreRecord]
+        do {
+            journalLock = try restoreJournal.acquireLock()
+            try reloadRestoreHistory()
+            let requested = Set(recordIDs)
+            guard requested.count == recordIDs.count,
+                  reviewedRecords.count == recordIDs.count,
+                  reviewedRecords.allSatisfy({ reviewed in restoreRecords.contains(reviewed) }) else {
+                throw TrashSafetyError.rejected("復元履歴が変更されました。対象を選び直してください。")
+            }
+            records = reviewedRecords
+        } catch {
+            restoreHistoryError = error.localizedDescription
+            return
+        }
+        clearCleanupSelection()
+        selectedEntryID = nil
+        restoreOutcomes = []
+        restoreProgress = 0
+        isRestoring = true
+        Task {
+            defer { withExtendedLifetime(journalLock) {} }
+            for record in records {
+                let outcome = await Task.detached(priority: .userInitiated) {
+                    RestoreExecutor.execute(record)
+                }.value
+                var message = outcome.message ?? (outcome.restored ? "元の場所へ復元しました。" : "復元できませんでした。")
+                if outcome.restored {
+                    restoreRecords.removeAll { $0.id == record.id }
+                    unsavedRestoreRecords.removeValue(forKey: record.id)
+                    restoredRecordIDs.insert(record.id)
+                    do {
+                        try persistRestoreHistory()
+                    } catch {
+                        restoreHistoryError = "ファイルは復元しましたが、履歴の更新に失敗しました。\n\(error.localizedDescription)"
+                        message += " 履歴の更新に失敗したため、再起動後に古い記録が表示される場合があります。"
+                    }
+                }
+                restoreOutcomes.append(RestoreOutcome(id: record.id, originalURL: record.originalURL,
+                                                      succeeded: outcome.restored, message: message))
+                restoreProgress += 1
+            }
+            isRestoring = false
+            rescanAfterFileOperation()
+        }
+    }
+
+    private func reloadRestoreHistory() throws {
+        var records = try restoreJournal.load().filter { !restoredRecordIDs.contains($0.id) }
+        let known = Set(records.map(\.id))
+        records.append(contentsOf: unsavedRestoreRecords.values.filter { !known.contains($0.id) })
+        restoreRecords = records.sorted { $0.trashedAt > $1.trashedAt }
+        restoreHistoryError = nil
+    }
+
+    private func persistRestoreHistory() throws {
+        try restoreJournal.save(restoreRecords)
+        unsavedRestoreRecords.removeAll()
+        restoredRecordIDs.removeAll()
+        restoreHistoryError = nil
+    }
+
+    private func rescanAfterFileOperation() {
+        // Restoring after relaunch does not imply permission to start a new scan
+        // of the default home directory. Refresh only an existing inventory.
+        let hadInventory = result != nil
+        result = nil
+        entryIndex = [:]
+        allFiles = []
+        largestFiles = []
+        systemDataEntries = []
+        cleanupEntries = []
+        visibleCleanupEntries = []
+        cleanupAssessments = [:]
+        if hadInventory { scan() }
+    }
+
+    func dismissTrashReport(reportID: UUID) {
+        guard trashReport?.id == reportID else { return }
+        trashReport = nil
+    }
+
+    func openTrash() {
+        NSWorkspace.shared.open(homeDirectory.appendingPathComponent(".Trash", isDirectory: true))
     }
 }

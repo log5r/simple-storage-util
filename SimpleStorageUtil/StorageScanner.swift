@@ -15,6 +15,93 @@ struct StorageEntry: Identifiable, Sendable {
     let fileCount: Int
     /// False when this entry or part of its subtree could not be inspected.
     let isAccessible: Bool
+    let accessedAt: Date?
+    let createdAt: Date?
+    let snapshot: FileSnapshot?
+
+    init(id: String, url: URL, name: String, isDirectory: Bool, isSymbolicLink: Bool,
+         allocatedSize: Int64, logicalSize: Int64, modifiedAt: Date?, children: [StorageEntry],
+         fileCount: Int, isAccessible: Bool, accessedAt: Date? = nil, createdAt: Date? = nil,
+         snapshot: FileSnapshot? = nil) {
+        self.id = id
+        self.url = url
+        self.name = name
+        self.isDirectory = isDirectory
+        self.isSymbolicLink = isSymbolicLink
+        self.allocatedSize = allocatedSize
+        self.logicalSize = logicalSize
+        self.modifiedAt = modifiedAt
+        self.children = children
+        self.fileCount = fileCount
+        self.isAccessible = isAccessible
+        self.accessedAt = accessedAt
+        self.createdAt = createdAt
+        self.snapshot = snapshot
+    }
+}
+
+/// Captured during traversal, then compared again before a destructive operation.
+/// Access time is deliberately excluded: merely previewing an item can change it.
+struct FileSnapshot: Equatable, Codable, Sendable {
+    let device: dev_t
+    let inode: ino_t
+    let mode: mode_t
+    let linkCount: Int
+    let flags: UInt32
+    let logicalSize: Int64
+    private let modified: FileTimestamp
+    private let changed: FileTimestamp
+    private let created: FileTimestamp
+
+    var isRegularFile: Bool { mode & mode_t(S_IFMT) == mode_t(S_IFREG) }
+    var isLocked: Bool { flags & UInt32(UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND | SF_APPEND) != 0 }
+    /// Dataless placeholders can belong to providers other than iCloud. These
+    /// flags also identify OS-managed items that must stay outside cleanup.
+    var isSystemManaged: Bool { flags & UInt32(SF_DATALESS | SF_RESTRICTED | SF_NOUNLINK) != 0 }
+
+    init(metadata: stat) {
+        device = metadata.st_dev
+        inode = metadata.st_ino
+        mode = metadata.st_mode
+        linkCount = Int(metadata.st_nlink)
+        flags = metadata.st_flags
+        logicalSize = Int64(metadata.st_size)
+        modified = FileTimestamp(metadata.st_mtimespec)
+        changed = FileTimestamp(metadata.st_ctimespec)
+        created = FileTimestamp(metadata.st_birthtimespec)
+    }
+
+    /// A rename changes ctime; every other captured identity/content attribute must match.
+    func matchesAfterMove(_ other: FileSnapshot) -> Bool {
+        device == other.device && inode == other.inode && mode == other.mode
+            && linkCount == other.linkCount && flags == other.flags
+            && logicalSize == other.logicalSize && modified == other.modified && created == other.created
+    }
+
+    static func read(at url: URL) -> FileSnapshot? {
+        var metadata = stat()
+        guard url.withUnsafeFileSystemRepresentation({ path in
+            guard let path else { return false }
+            return lstat(path, &metadata) == 0
+        }) else { return nil }
+        return FileSnapshot(metadata: metadata)
+    }
+}
+
+private struct FileTimestamp: Equatable, Codable, Sendable {
+    let seconds: Int
+    let nanoseconds: Int
+
+    init(_ value: timespec) {
+        seconds = value.tv_sec
+        nanoseconds = value.tv_nsec
+    }
+
+    static func date(_ value: timespec) -> Date? {
+        // Zero/negative dates represent absent metadata on some filesystems.
+        guard value.tv_sec > 0, (0..<1_000_000_000).contains(value.tv_nsec) else { return nil }
+        return Date(timeIntervalSince1970: Double(value.tv_sec) + Double(value.tv_nsec) / 1_000_000_000)
+    }
 }
 
 enum ScanIssueKind: String, Sendable {
@@ -156,15 +243,16 @@ private final class Traversal {
                        allocated: Int64 = 0, logical: Int64 = 0, count: Int = 0,
                        accessible: Bool = false) -> StorageEntry {
         let mode = metadata.map { $0.st_mode & mode_t(S_IFMT) }
-        let date = metadata.map {
-            Date(timeIntervalSince1970: Double($0.st_mtimespec.tv_sec) + Double($0.st_mtimespec.tv_nsec) / 1_000_000_000)
-        }
+        let date = metadata.flatMap { FileTimestamp.date($0.st_mtimespec) }
         return StorageEntry(id: url.path, url: url,
                             name: url.path == "/" ? "/" : url.lastPathComponent,
                             isDirectory: mode == mode_t(S_IFDIR),
                             isSymbolicLink: mode == mode_t(S_IFLNK), allocatedSize: allocated,
                             logicalSize: logical, modifiedAt: date, children: children,
-                            fileCount: count, isAccessible: accessible)
+                            fileCount: count, isAccessible: accessible,
+                            accessedAt: metadata.flatMap { FileTimestamp.date($0.st_atimespec) },
+                            createdAt: metadata.flatMap { FileTimestamp.date($0.st_birthtimespec) },
+                            snapshot: metadata.map { FileSnapshot(metadata: $0) })
     }
 
     /// An explicit heap stack avoids exhausting the small stack of a cooperative
