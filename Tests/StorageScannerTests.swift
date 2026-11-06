@@ -1,0 +1,142 @@
+import Foundation
+import Darwin
+
+private enum TestFailure: Error, CustomStringConvertible {
+    case assertion(String)
+    var description: String { switch self { case let .assertion(message): return message } }
+}
+
+private func expect(_ condition: @autoclosure () -> Bool, _ message: String) throws {
+    if !condition() { throw TestFailure.assertion(message) }
+}
+
+private func allocatedBytes(_ url: URL) throws -> Int64 {
+    var info = stat()
+    guard lstat(url.path, &info) == 0 else { throw TestFailure.assertion("lstat failed for fixture") }
+    return Int64(info.st_blocks) * 512
+}
+
+private func flatten(_ entry: StorageEntry) -> [StorageEntry] {
+    [entry] + entry.children.flatMap(flatten)
+}
+
+@main
+struct StorageScannerTests {
+    static func main() async throws {
+        let fm = FileManager.default
+        let fixture = fm.temporaryDirectory.appendingPathComponent("StorageScannerTests-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: fixture, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: fixture) }
+
+        let visible = fixture.appendingPathComponent("visible.bin")
+        let hidden = fixture.appendingPathComponent(".hidden.bin")
+        let subdirectory = fixture.appendingPathComponent("nested", isDirectory: true)
+        let nested = subdirectory.appendingPathComponent("nested.bin")
+        try Data(repeating: 0x41, count: 16_384).write(to: visible)
+        try Data(repeating: 0x42, count: 8_192).write(to: hidden)
+        try fm.createDirectory(at: subdirectory, withIntermediateDirectories: true)
+        try Data(repeating: 0x43, count: 4_096).write(to: nested)
+
+        let result = await StorageScanner.scan(url: fixture) { _ in }
+        let expected = try [fixture, visible, hidden, subdirectory, nested].reduce(Int64(0)) { try $0 + allocatedBytes($1) }
+        try expect(result.root.allocatedSize == expected, "Allocation must match stat blocks, including directory storage")
+        try expect(result.root.logicalSize == 28_672, "Logical file bytes must be aggregated")
+        try expect(result.root.fileCount == 3, "Nested file count is wrong")
+        try expect(result.root.children.contains { $0.name == ".hidden.bin" }, "Hidden files must be scanned")
+        try expect(result.root.isAccessible && result.issues.isEmpty, "Readable fixture must be complete")
+        try expect(!result.wasCancelled, "Normal scan should finish")
+        print("PASS allocated totals, hidden entries, recursive aggregation")
+
+        let hardlink = fixture.appendingPathComponent("hardlink.bin")
+        try expect(link(visible.path, hardlink.path) == 0, "Could not create hardlink fixture")
+        let withHardlink = await StorageScanner.scan(url: fixture) { _ in }
+        // Directory allocation may change when adding an entry; derive the total again.
+        let uniqueAllocation = try [fixture, visible, hidden, subdirectory, nested].reduce(Int64(0)) { try $0 + allocatedBytes($1) }
+        try expect(withHardlink.root.allocatedSize == uniqueAllocation, "Hardlinked contents must only count once")
+        try expect(withHardlink.root.fileCount == 4, "Both hardlink names should remain visible")
+        let linkedEntries = withHardlink.root.children.filter { $0.name == "visible.bin" || $0.name == "hardlink.bin" }
+        try expect(linkedEntries.filter { $0.allocatedSize == 0 }.count == 1, "One duplicate allocation must be zero")
+        print("PASS hardlink allocation deduplication")
+
+        let loop = subdirectory.appendingPathComponent("loop")
+        try fm.createSymbolicLink(at: loop, withDestinationURL: fixture)
+        let withSymlink = await StorageScanner.scan(url: fixture) { _ in }
+        let scannedLink = flatten(withSymlink.root).first { $0.url == loop }
+        try expect(scannedLink?.isSymbolicLink == true, "Symlink must be marked")
+        try expect(scannedLink?.children.isEmpty == true, "Directory symlink must not be traversed")
+        try expect(withSymlink.root.fileCount == 5, "Symlink loop must not multiply entries")
+        let rootLink = await StorageScanner.scan(url: loop) { _ in }
+        try expect(rootLink.root.isSymbolicLink && rootLink.root.children.isEmpty, "A symlink selected as root must not be followed")
+        print("PASS symlink loop and root symlink")
+
+        let sparse = fixture.appendingPathComponent("sparse.bin")
+        let sparseFD = open(sparse.path, O_CREAT | O_RDWR, 0o600)
+        try expect(sparseFD >= 0, "Could not create sparse fixture")
+        try expect(ftruncate(sparseFD, 16 * 1_024 * 1_024) == 0, "Could not size sparse fixture")
+        close(sparseFD)
+        let sparseResult = await StorageScanner.scan(url: sparse) { _ in }
+        try expect(sparseResult.root.logicalSize == 16 * 1_024 * 1_024, "Sparse logical size is wrong")
+        let sparseAllocated = try allocatedBytes(sparse)
+        try expect(sparseResult.root.allocatedSize == sparseAllocated, "Sparse allocation must come from blocks")
+        try expect(sparseResult.root.allocatedSize < sparseResult.root.logicalSize, "Sparse files must not claim logical bytes as physical bytes")
+        print("PASS sparse file allocation")
+
+        let absent = await StorageScanner.scan(url: fixture.appendingPathComponent("missing")) { _ in }
+        try expect(!absent.root.isAccessible && absent.issues.count == 1, "Missing roots must report a readable error")
+        try expect(absent.issues.first?.kind == .other, "Missing paths must not be classified as permission denials")
+        let legacyIssue = ScanIssue(id: "legacy", path: fixture.path, message: "An ordinary issue")
+        try expect(legacyIssue.kind == .other, "Existing issue initializers must default to the ordinary issue kind")
+        let denied = fixture.appendingPathComponent("denied", isDirectory: true)
+        try fm.createDirectory(at: denied, withIntermediateDirectories: true)
+        try Data(repeating: 0x44, count: 4096).write(to: denied.appendingPathComponent("secret"))
+        try expect(chmod(denied.path, 0) == 0, "Could not change fixture permissions")
+        let deniedResult = await StorageScanner.scan(url: denied) { _ in }
+        chmod(denied.path, 0o700)
+        if getuid() != 0 {
+            try expect(!deniedResult.root.isAccessible && deniedResult.issues.count == 1, "Permission denial must be explicit")
+            try expect(deniedResult.root.allocatedSize == 0, "Unreadable subtrees must not invent totals")
+            try expect(deniedResult.issues.first?.kind == .permissionDenied, "OS access denial must have a structured permission kind")
+        }
+        print("PASS missing path and access-denied reporting")
+
+        let task = Task.detached { await StorageScanner.scan(url: fixture) { _ in } }
+        task.cancel()
+        let cancelled = await task.value
+        try expect(cancelled.wasCancelled, "Task cancellation must reach the scanner")
+        let partialTask = Task.detached {
+            await StorageScanner.scan(url: fixture) { update in
+                if update.filesScanned == 0 {
+                    // Advance beyond the progress throttle, then cancel from the
+                    // first file update on the worker's own task.
+                    Thread.sleep(forTimeInterval: 0.16)
+                } else {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
+            }
+        }
+        let partial = await partialTask.value
+        try expect(partial.wasCancelled, "Cancellation during traversal must be preserved")
+        try expect(partial.root.fileCount > 0 && partial.root.fileCount < 7, "Cancelled scan must return a partial measured tree")
+        try expect(!partial.root.isAccessible, "An interrupted directory must not appear fully inspected")
+        print("PASS cancellation before and during traversal")
+
+        let depthRoot = fixture.appendingPathComponent("deep", isDirectory: true)
+        var deep = depthRoot
+        for _ in 0..<130 {
+            deep.appendPathComponent("d", isDirectory: true)
+            try fm.createDirectory(at: deep, withIntermediateDirectories: true)
+        }
+        let deepResult = await StorageScanner.scan(url: depthRoot) { _ in }
+        try expect(!deepResult.issues.isEmpty && !deepResult.root.isAccessible, "Excessive nesting must be bounded and reported")
+        print("PASS bounded directory depth")
+
+        if let volume = VolumeInfo.read(at: fixture) {
+            try expect(volume.totalBytes > 0 && volume.availableBytes >= 0, "Volume capacity must be real and nonnegative")
+            try expect(volume.availableBytes <= volume.totalBytes, "Free capacity must not exceed total capacity")
+            print("PASS real volume capacity")
+        } else {
+            throw TestFailure.assertion("Could not read volume capacity for temporary fixture")
+        }
+        print("All scanner tests passed.")
+    }
+}
