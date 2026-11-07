@@ -62,6 +62,10 @@ struct ContentView: View {
             }
             #endif
         }
+        // The grant is changed in System Settings, which deactivates this app.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            store.refreshFullDiskAccessStatus()
+        }
     }
 
     // Each presentation owns its original token. A late dismissal from another
@@ -420,6 +424,12 @@ struct ContentView: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 0)
+            Button { store.presentAccessGuide() } label: {
+                Label("フルディスクアクセス：\(store.fullDiskAccessStatus.title)",
+                      systemImage: store.fullDiskAccessStatus.symbol)
+            }
+            .buttonStyle(.borderless)
+            .help("アクセスの案内を開く")
             Button { showingAbout = true } label: { Label("集計方法について", systemImage: "questionmark.circle") }
                 .labelStyle(.iconOnly).buttonStyle(.borderless).help("集計方法について")
         }
@@ -430,7 +440,9 @@ struct ContentView: View {
     private var issuesSheet: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("スキャンの範囲とアクセス").font(.title2).accessibilityAddTraits(.isHeader)
-            Text("アクセス拒否・スキップ・中断した領域は、サイズに含まれない場合があります。必要な場合はフルディスクアクセスを許可してから再スキャンしてください。")
+            Text(store.shouldSuggestFullDiskAccess
+                 ? "アクセス拒否・スキップ・中断した領域は、サイズに含まれない場合があります。必要な場合はフルディスクアクセスを許可してから再スキャンしてください。"
+                 : "アクセス拒否・スキップ・中断した領域は、サイズに含まれない場合があります。")
                 .foregroundStyle(.secondary)
             if store.result?.wasCancelled == true {
                 Label("このスキャンは中断されました。表示しているサイズは途中までの集計です。", systemImage: "stop.circle")
@@ -443,7 +455,9 @@ struct ContentView: View {
                 .padding(.vertical, 4)
             }
             HStack {
-                Button { openAccessGuideAfterSheet() } label: { Label("アクセスを許可する方法を見る", systemImage: "lock.shield") }
+                if store.shouldSuggestFullDiskAccess {
+                    Button { openAccessGuideAfterSheet() } label: { Label("アクセスを許可する方法を見る", systemImage: "lock.shield") }
+                }
                 Spacer()
                 Button("閉じる") { store.showIssues = false }
                     .keyboardShortcut(.cancelAction)

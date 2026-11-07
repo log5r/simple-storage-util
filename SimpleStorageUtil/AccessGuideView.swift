@@ -2,7 +2,8 @@ import SwiftUI
 import AppKit
 
 /// macOS grants Full Disk Access in System Settings, not in an app-owned dialog.
-/// This guide never infers a global grant from access to an individual directory.
+/// The grant shown here comes from FullDiskAccessProbe, never from access to
+/// an individual directory the user picked or scanned.
 struct AccessGuideView: View {
     @ObservedObject var store: StorageStore
 
@@ -22,7 +23,9 @@ struct AccessGuideView: View {
                 if !store.permissionIssues.isEmpty {
                     Section {
                         Label("前回の解析でアクセス拒否を検出しました", systemImage: "exclamationmark.folder")
-                        Text("許可が必要な場合と、ファイル自体の権限で制限されている場合があります。読み取れた結果はそのまま確認できます。")
+                        Text(store.shouldSuggestFullDiskAccess
+                             ? "許可が必要な場合と、ファイル自体の権限で制限されている場合があります。読み取れた結果はそのまま確認できます。"
+                             : "ファイル自体の権限やmacOSの保護で制限されています。読み取れた結果はそのまま確認できます。")
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -39,7 +42,7 @@ struct AccessGuideView: View {
                 if !store.permissionIssues.isEmpty { restrictedLocations }
 
                 Section {
-                    Text("フルディスクアクセスを許可しても、通常のファイル権限やmacOSの保護により読めない場所は残る場合があります。許可状態は再スキャンの結果で確認します。")
+                    Text("フルディスクアクセスを許可しても、通常のファイル権限やmacOSの保護により読めない場所は残る場合があります。許可状態は、保護された場所を実際に読み取れるかどうかで、起動時とこのアプリに戻ったときに確認します。")
                         .foregroundStyle(.secondary)
                 }
 
@@ -59,9 +62,11 @@ struct AccessGuideView: View {
                     .buttonStyle(.bordered)
                     .keyboardShortcut(.cancelAction)
                 Spacer()
-                Text("許可せず、読める範囲だけの解析も可能です。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if store.shouldSuggestFullDiskAccess {
+                    Text("許可せず、読める範囲だけの解析も可能です。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 if #available(macOS 26.0, *) {
                     scanButton.buttonStyle(.glassProminent)
                 } else {
@@ -103,11 +108,16 @@ struct AccessGuideView: View {
 
     private var fullDiskAccess: some View {
         Section {
+            LabeledContent("現在の状態") {
+                Label(store.fullDiskAccessStatus.title, systemImage: store.fullDiskAccessStatus.symbol)
+            }
             Text("フルディスクアクセスは、メールやメッセージなど他のアプリのデータにもアクセスできる広い許可です。StorageScopeは解析時に名前・サイズ・更新日時を読み取り、外部へ送信しません。")
                 .foregroundStyle(.secondary)
-            Text("1. システム設定の「フルディスクアクセス」を開く")
-            Text("2. 「＋」から、現在起動しているStorageScopeを追加する")
-            Text("3. StorageScopeをオンにし、必要に応じてアプリを開き直す")
+            if store.shouldSuggestFullDiskAccess {
+                Text("1. システム設定の「フルディスクアクセス」を開く")
+                Text("2. 「＋」から、現在起動しているStorageScopeを追加する")
+                Text("3. StorageScopeをオンにし、必要に応じてアプリを開き直す")
+            }
             HStack {
                 Button { store.openFullDiskAccess() } label: {
                     Label("設定を開く", systemImage: "gearshape")

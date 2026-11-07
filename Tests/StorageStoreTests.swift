@@ -153,7 +153,7 @@ struct StorageStoreTests {
             try Data([1]).write(to: denied.appendingPathComponent("unreadable.bin"))
             guard chmod(denied.path, 0) == 0 else { throw StoreTestFailure.assertion("Cannot prepare permission-denied fixture") }
             defer { chmod(denied.path, 0o700) }
-            let permissionStore = StorageStore()
+            let permissionStore = StorageStore(checkFullDiskAccess: { .notGranted })
             permissionStore.scan(url: denied)
             try await waitUntilFinished(permissionStore)
             try expect(permissionStore.permissionIssues.count == 1, "OS access denial must remain typed in the store")
@@ -166,7 +166,7 @@ struct StorageStoreTests {
             try await waitUntilFinished(permissionStore)
             try expect(!permissionStore.showAccessGuide, "Repeated denials must not repeatedly force the guide")
 
-            let occupiedSheetStore = StorageStore()
+            let occupiedSheetStore = StorageStore(checkFullDiskAccess: { .notGranted })
             occupiedSheetStore.showIssues = true
             occupiedSheetStore.scan(url: denied)
             try await waitUntilFinished(occupiedSheetStore)
@@ -176,13 +176,29 @@ struct StorageStoreTests {
             try await waitUntilFinished(occupiedSheetStore)
             try expect(occupiedSheetStore.showAccessGuide, "A suppressed presentation must not consume the one-time guide")
 
+            var simulatedGrant = FullDiskAccessStatus.granted
+            let grantedStore = StorageStore(checkFullDiskAccess: { simulatedGrant })
+            try expect(grantedStore.fullDiskAccessStatus == .granted && !grantedStore.shouldSuggestFullDiskAccess,
+                       "The grant must be known from launch, before any scan")
+            grantedStore.scan(url: denied)
+            try await waitUntilFinished(grantedStore)
+            try expect(grantedStore.permissionIssues.count == 1 && !grantedStore.showAccessGuide,
+                       "A denial under an active grant stays reported without suggesting the grant")
+            simulatedGrant = .unknown
+            grantedStore.refreshFullDiskAccessStatus()
+            try expect(grantedStore.fullDiskAccessStatus == .unknown && grantedStore.shouldSuggestFullDiskAccess,
+                       "Returning from Settings must replace the status shown at launch")
+            grantedStore.scan()
+            try await waitUntilFinished(grantedStore)
+            try expect(grantedStore.showAccessGuide, "An unconfirmed grant must keep the guide available")
+
             guard chmod(denied.path, 0o700) == 0 else { throw StoreTestFailure.assertion("Cannot restore fixture permissions") }
             permissionStore.scan()
             try await waitUntilFinished(permissionStore)
             try expect(permissionStore.permissionIssues.isEmpty && !permissionStore.showAccessGuide,
                        "A successful retry must replace old denial evidence without claiming global permission")
         }
-        print("PASS permission preflight, typed denial evidence, one-time guide and sheet coordination")
+        print("PASS permission preflight, typed denial evidence, one-time guide, grant status and sheet coordination")
         // A private fixture and injected recycler exercise the real store flow
         // without ever calling Finder or touching the user's Trash.
         let cleanupHome = fixture.appendingPathComponent("cleanup-home", isDirectory: true).resolvingSymlinksInPath()

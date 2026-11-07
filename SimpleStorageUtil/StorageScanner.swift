@@ -270,7 +270,7 @@ private final class Traversal {
         let message: String
         switch code {
         case EACCES, EPERM:
-            message = "アクセス権がありません。必要に応じてフルディスクアクセスを許可してください。"
+            message = "アクセス権がありません。"
         case ENOENT:
             message = "項目が見つかりません。スキャン中に移動または削除された可能性があります。"
         case ELOOP:

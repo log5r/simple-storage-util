@@ -204,6 +204,7 @@ final class StorageStore: ObservableObject {
     @Published var showAccessGuide = false
     @Published private(set) var hasOpenedAccessSettings = false
     @Published private(set) var accessGuideForFullDiskScan = false
+    @Published private(set) var fullDiskAccessStatus: FullDiskAccessStatus = .unknown
     @Published private(set) var largestFiles: [StorageEntry] = []
     @Published private(set) var systemDataEntries: [StorageEntry] = []
     @Published var cleanupSettings = CleanupSettings() {
@@ -256,12 +257,15 @@ final class StorageStore: ObservableObject {
     private var scanTask: Task<IndexedScan, Never>?
     private var scanID = UUID()
     private var hasAutomaticallyPresentedAccessGuide = false
+    private let checkFullDiskAccess: () -> FullDiskAccessStatus
 
     init(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
          recycle: (@MainActor (URL) async -> TrashRecycleResult)? = nil,
-         restoreJournalURL: URL? = nil) {
+         restoreJournalURL: URL? = nil,
+         checkFullDiskAccess: (() -> FullDiskAccessStatus)? = nil) {
         self.homeDirectory = homeDirectory
         self.recycle = recycle
+        self.checkFullDiskAccess = checkFullDiskAccess ?? { FullDiskAccessProbe.check(homeDirectory: homeDirectory) }
         self.restoreJournal = RestoreJournal(url: restoreJournalURL ?? homeDirectory
             .appendingPathComponent("Library/Application Support", isDirectory: true)
             .appendingPathComponent(Bundle.main.bundleIdentifier ?? "dev.log5.StorageScope", isDirectory: true)
@@ -273,6 +277,7 @@ final class StorageStore: ObservableObject {
         }
         rootURL = homeDirectory
         volume = VolumeInfo.read(at: rootURL)
+        refreshFullDiskAccessStatus()
     }
 
     deinit {
@@ -352,6 +357,12 @@ final class StorageStore: ObservableObject {
     /// A denial can come from privacy controls or ordinary filesystem permissions.
     /// This is evidence from the last scan, not a claim about global authorization.
     var permissionIssues: [ScanIssue] { result?.issues.filter { $0.kind == .permissionDenied } ?? [] }
+    /// With the grant in place, granting it again cannot resolve a denial.
+    var shouldSuggestFullDiskAccess: Bool { fullDiskAccessStatus != .granted }
+
+    func refreshFullDiskAccessStatus() {
+        fullDiskAccessStatus = checkFullDiskAccess()
+    }
 
     func scan(url: URL? = nil) {
         guard !isTrashing, !isRestoring, pendingTrashPlan == nil else { return }
@@ -407,7 +418,8 @@ final class StorageStore: ObservableObject {
             self.isScanning = false
             self.isCancelling = false
             self.scanTask = nil
-            if !self.permissionIssues.isEmpty, !self.hasAutomaticallyPresentedAccessGuide,
+            if !self.permissionIssues.isEmpty, self.shouldSuggestFullDiskAccess,
+               !self.hasAutomaticallyPresentedAccessGuide,
                !self.showIssues, !self.showAccessGuide, !self.showRestoreHistory, self.trashReport == nil {
                 self.hasAutomaticallyPresentedAccessGuide = true
                 self.presentAccessGuide()
