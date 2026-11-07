@@ -2,7 +2,8 @@ import Foundation
 import Darwin
 
 /// A point-in-time view of a filesystem entry. Sizes are bytes, not rounded units.
-struct StorageEntry: Identifiable, Sendable {
+/// A class so the tree and the store's indexes share one copy of each entry.
+final class StorageEntry: Identifiable, Sendable {
     let id: String
     let url: URL
     let name: String
@@ -184,13 +185,10 @@ private final class Traversal {
     private var visitedDirectories = Set<FileIdentity>()
     private var issues: [ScanIssue] = []
     private var omittedIssueCount = 0
-    private var entriesVisited = 0
     private var filesScanned = 0
     private var bytesScanned: Int64 = 0
     private var lastProgress = Date.distantPast
-    private var hitEntryLimit = false
-    // Bound both memory and open directory descriptors on exceptionally large trees.
-    private let maximumEntries = 500_000
+    // Each level holds one directory descriptor open, so depth bounds descriptor use.
     private let maximumDepth = 128
     private let maximumIssues = 2_000
 
@@ -305,7 +303,7 @@ private final class Traversal {
         }
         var stack: [DirectoryFrame] = [root]
         while let frame = stack.last {
-            if Task.isCancelled || hitEntryLimit {
+            if Task.isCancelled {
                 frame.accessible = false
             } else if let directory = frame.directory {
                 errno = 0
@@ -316,11 +314,6 @@ private final class Traversal {
                         }
                     }
                     if name == "." || name == ".." { continue }
-                    if entriesVisited >= maximumEntries {
-                        hitEntryLimit = true
-                        recordIssue(path: rootURL.path, message: "500,000 件の上限に達したため、残りの項目は未集計です。対象フォルダを絞って解析してください。")
-                        continue
-                    }
                     let childURL = frame.url.appendingPathComponent(name, isDirectory: pointer.pointee.d_type == DT_DIR)
                     let outcome = autoreleasepool {
                         inspect(url: childURL, parentDescriptor: frame.descriptor, entryName: name, depth: stack.count)
@@ -362,7 +355,6 @@ private final class Traversal {
             recordPOSIXIssue(path: url.path, code: errorCode)
             return .entry(entry(url: url))
         }
-        entriesVisited += 1
         let mode = metadata.st_mode & mode_t(S_IFMT)
         let isDirectory = mode == mode_t(S_IFDIR)
         if rootDevice == nil { rootDevice = metadata.st_dev }

@@ -65,6 +65,27 @@ private struct CleanupIndex: Sendable {
     }
 }
 
+/// The rows to show, and how many candidates matched in total.
+private struct CleanupMatches: Sendable {
+    let visible: [StorageEntry]
+    let count: Int
+
+    static func build(entries: [StorageEntry], assessments: [String: CleanupAssessment],
+                      filter: CleanupFilter, query: String) -> CleanupMatches {
+        var visible: [StorageEntry] = []
+        var count = 0
+        for entry in entries {
+            if Task.isCancelled { break }
+            guard filter == .all || assessments[entry.id]?.matches(filter: filter) == true else { continue }
+            guard query.isEmpty || entry.name.localizedCaseInsensitiveContains(query)
+                || entry.url.path.localizedCaseInsensitiveContains(query) else { continue }
+            count += 1
+            if visible.count < StorageStore.displayedRowLimit { visible.append(entry) }
+        }
+        return CleanupMatches(visible: visible, count: count)
+    }
+}
+
 private struct CleanupDisplayEligibility {
     let reason: String?
 }
@@ -100,14 +121,15 @@ private struct IndexedScan: Sendable {
             }
         }
         return IndexedScan(result: result, entries: entries,
-                           largestFiles: Array(files.prefix(2_000)),
+                           largestFiles: Array(files.prefix(StorageStore.displayedRowLimit)),
                            allFiles: files,
                            systemData: distinct.sorted(by: sizeOrder))
     }
 
     static func sizeOrder(_ lhs: StorageEntry, _ rhs: StorageEntry) -> Bool {
         if lhs.allocatedSize != rhs.allocatedSize { return lhs.allocatedSize > rhs.allocatedSize }
-        return lhs.url.path.localizedStandardCompare(rhs.url.path) == .orderedAscending
+        // Equal sizes are common, and localized comparison dominated indexing at this scale.
+        return lhs.id < rhs.id
     }
 
     private static func isSystemDataLocation(_ url: URL) -> Bool {
@@ -136,6 +158,12 @@ private struct IndexedScan: Sendable {
 
 @MainActor
 final class StorageStore: ObservableObject {
+    /// SwiftUI Table builds state for every row up front and takes minutes at
+    /// millions of rows. Lists are sorted by size, so this keeps the largest items.
+    nonisolated static let displayedRowLimit = 2_000
+    /// Filtering this many candidates takes under a frame, so typing needs no progress UI.
+    private nonisolated static let synchronousFilterLimit = 5_000
+
     @Published var rootURL = FileManager.default.homeDirectoryForCurrentUser
     @Published private(set) var volume: VolumeInfo?
     @Published private(set) var result: ScanResult?
@@ -186,7 +214,9 @@ final class StorageStore: ObservableObject {
         }
     }
     @Published private(set) var cleanupEntries: [StorageEntry] = []
+    /// At most `displayedRowLimit` rows. `matchingCleanupCount` is the full total.
     @Published private(set) var visibleCleanupEntries: [StorageEntry] = []
+    @Published private(set) var matchingCleanupCount = 0
     @Published private(set) var isEvaluatingCleanup = false
     @Published private(set) var selectedCleanupIDs = Set<String>()
     @Published private(set) var pendingTrashPlan: TrashPlan?
@@ -203,6 +233,7 @@ final class StorageStore: ObservableObject {
     private var cleanupAssessments: [String: CleanupAssessment] = [:]
     private var cleanupDisplayEligibility: [String: CleanupDisplayEligibility] = [:]
     private var cleanupTask: Task<CleanupIndex, Never>?
+    private var cleanupFilterTask: Task<CleanupMatches, Never>?
     private var cleanupID = UUID()
     private let homeDirectory: URL
     private let restoreJournal: RestoreJournal
@@ -235,6 +266,7 @@ final class StorageStore: ObservableObject {
     deinit {
         scanTask?.cancel()
         cleanupTask?.cancel()
+        cleanupFilterTask?.cancel()
     }
 
     var selectedEntry: StorageEntry? {
@@ -287,6 +319,8 @@ final class StorageStore: ObservableObject {
         guard !isTrashing, !isRestoring, pendingTrashPlan == nil else { return }
         scanTask?.cancel()
         cleanupTask?.cancel()
+        cleanupTask = nil
+        cleanupFilterTask?.cancel()
         cleanupID = UUID()
         isEvaluatingCleanup = false
         cleanupDisplayEligibility = [:]
@@ -297,6 +331,7 @@ final class StorageStore: ObservableObject {
         selectedEntryID = nil
         clearCleanupSelection()
         if changedRoot {
+            Self.releaseInBackground(inventory)
             result = nil
             entryIndex.removeAll()
             largestFiles = []
@@ -304,6 +339,7 @@ final class StorageStore: ObservableObject {
             allFiles = []
             cleanupEntries = []
             visibleCleanupEntries = []
+            matchingCleanupCount = 0
             cleanupAssessments = [:]
             currentDirectoryID = nil
             searchText = ""
@@ -329,6 +365,7 @@ final class StorageStore: ObservableObject {
         Task { [weak self] in
             let indexed = await worker.value
             guard let self, self.scanID == identifier else { return }
+            Self.releaseInBackground(self.inventory)
             self.entryIndex = indexed.entries
             self.largestFiles = indexed.largestFiles
             self.systemDataEntries = indexed.systemData
@@ -463,12 +500,37 @@ final class StorageStore: ObservableObject {
     }
 
     private func refreshVisibleCleanupEntries() {
+        // A running assessment applies the latest criteria when it finishes.
+        guard cleanupTask == nil else { return }
+        cleanupFilterTask?.cancel()
+        let identifier = UUID()
+        cleanupID = identifier
+        let entries = cleanupEntries
+        let assessments = cleanupAssessments
+        let filter = cleanupFilter
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        visibleCleanupEntries = cleanupEntries.filter { entry in
-            guard cleanupAssessments[entry.id]?.matches(filter: cleanupFilter) == true else { return false }
-            return query.isEmpty || entry.name.localizedCaseInsensitiveContains(query)
-                || entry.url.path.localizedCaseInsensitiveContains(query)
+        guard entries.count > Self.synchronousFilterLimit else {
+            applyCleanupMatches(CleanupMatches.build(entries: entries, assessments: assessments,
+                                                     filter: filter, query: query))
+            return
         }
+        isEvaluatingCleanup = true
+        let worker = Task.detached(priority: .userInitiated) {
+            CleanupMatches.build(entries: entries, assessments: assessments, filter: filter, query: query)
+        }
+        cleanupFilterTask = worker
+        Task { [weak self] in
+            let matches = await worker.value
+            guard let self, self.cleanupID == identifier else { return }
+            self.applyCleanupMatches(matches)
+        }
+    }
+
+    private func applyCleanupMatches(_ matches: CleanupMatches) {
+        visibleCleanupEntries = matches.visible
+        matchingCleanupCount = matches.count
+        isEvaluatingCleanup = false
+        cleanupFilterTask = nil
     }
 
     var selectedCleanupBytes: Int64 {
@@ -481,12 +543,15 @@ final class StorageStore: ObservableObject {
 
     private func rebuildCleanupCandidates() {
         cleanupTask?.cancel()
+        cleanupTask = nil
+        cleanupFilterTask?.cancel()
         let identifier = UUID()
         cleanupID = identifier
         cleanupAssessments = [:]
         cleanupDisplayEligibility = [:]
         cleanupEntries = []
         visibleCleanupEntries = []
+        matchingCleanupCount = 0
         guard !allFiles.isEmpty else {
             isEvaluatingCleanup = false
             return
@@ -505,9 +570,8 @@ final class StorageStore: ObservableObject {
             guard let self, self.cleanupID == identifier else { return }
             self.cleanupAssessments = index.assessments
             self.cleanupEntries = index.entries
-            self.refreshVisibleCleanupEntries()
-            self.isEvaluatingCleanup = false
             self.cleanupTask = nil
+            self.refreshVisibleCleanupEntries()
         }
     }
 
@@ -734,6 +798,7 @@ final class StorageStore: ObservableObject {
         // Restoring after relaunch does not imply permission to start a new scan
         // of the default home directory. Refresh only an existing inventory.
         let hadInventory = result != nil
+        Self.releaseInBackground(inventory)
         result = nil
         entryIndex = [:]
         allFiles = []
@@ -741,8 +806,25 @@ final class StorageStore: ObservableObject {
         systemDataEntries = []
         cleanupEntries = []
         visibleCleanupEntries = []
+        matchingCleanupCount = 0
         cleanupAssessments = [:]
         if hadInventory { scan() }
+    }
+
+    /// Everything that keeps scanned entries alive.
+    private var inventory: some Sendable {
+        (result, entryIndex, allFiles, largestFiles, systemDataEntries,
+         cleanupEntries, visibleCleanupEntries, cleanupAssessments)
+    }
+
+    /// Freeing millions of entries takes seconds, so the main actor must not hold
+    /// the last reference. Callers clear their own references right after this call.
+    private nonisolated static func releaseInBackground(_ inventory: some Sendable) {
+        Task.detached(priority: .utility) {
+            // Wait for the caller's turn to end before dropping the last reference.
+            await MainActor.run {}
+            withExtendedLifetime(inventory) {}
+        }
     }
 
     func dismissTrashReport(reportID: UUID) {

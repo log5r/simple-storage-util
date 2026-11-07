@@ -380,19 +380,33 @@ struct StorageStoreTests {
         let manyHome = fixture.appendingPathComponent("many-home", isDirectory: true).resolvingSymlinksInPath()
         let manyDownloads = manyHome.appendingPathComponent("Downloads", isDirectory: true)
         try fm.createDirectory(at: manyDownloads, withIntermediateDirectories: true)
-        for index in 0..<2_005 {
+        for index in 0..<5_005 {
             try Data([1]).write(to: manyDownloads.appendingPathComponent("file-\(index).bin"))
         }
         let manyStore = StorageStore(homeDirectory: manyHome)
         manyStore.cleanupSettings.minimumBytes = 1
         manyStore.scan(url: manyDownloads)
         try await waitUntilFinished(manyStore)
-        try expect(manyStore.largestFiles.count == 2_000 && manyStore.cleanupEntries.count == 2_005,
+        try expect(manyStore.largestFiles.count == 2_000 && manyStore.cleanupEntries.count == 5_005,
                    "Cleanup candidates must include files outside the largest-2,000 list")
+        try expect(manyStore.visibleCleanupEntries.count == 2_000 && manyStore.matchingCleanupCount == 5_005,
+                   "The table must be bounded while the total keeps every candidate")
+        // Ties sort by path, so this file is outside the 2,000 rows shown first.
+        manyStore.searchText = "file-4999.bin"
+        try await waitUntilFinished(manyStore)
+        try expect(manyStore.matchingCleanupCount == 1 && manyStore.visibleCleanupEntries.first?.name == "file-4999.bin",
+                   "Search must reach candidates beyond the displayed rows")
+        manyStore.searchText = "file-"
+        manyStore.searchText = "file-4998.bin"
+        try await waitUntilFinished(manyStore)
+        try expect(manyStore.matchingCleanupCount == 1 && manyStore.visibleCleanupEntries.first?.name == "file-4998.bin",
+                   "Only the latest search may update a large candidate list")
+        manyStore.searchText = ""
+        try await waitUntilFinished(manyStore)
         manyStore.cleanupSettings.minimumBytes = Int64.max
         manyStore.cleanupSettings.minimumBytes = 1
         try await waitUntilFinished(manyStore)
-        try expect(manyStore.cleanupEntries.count == 2_005, "An older background assessment must not replace newer criteria")
+        try expect(manyStore.cleanupEntries.count == 5_005, "An older background assessment must not replace newer criteria")
         manyStore.cleanupSettings.minimumBytes = Int64.max
         manyStore.scan(url: nested)
         try await waitUntilFinished(manyStore)

@@ -38,10 +38,14 @@ struct CleanupView: View {
             .disabled(isBusy)
 
             HStack {
-                Text("\(store.visibleCleanupEntries.count.formatted()) 件の候補").font(.headline)
+                Text("\(store.matchingCleanupCount.formatted()) 件の候補").font(.headline)
                 Spacer()
                 Text("チェック済み \(store.selectedCleanupIDs.count.formatted()) 件 · \(spaceString(store.selectedCleanupBytes))")
                     .monospacedDigit()
+            }
+            if store.matchingCleanupCount > store.visibleCleanupEntries.count {
+                Text("サイズの大きい順に \(store.visibleCleanupEntries.count.formatted()) 件を表示しています。ほかの候補は検索や候補の種類で絞り込むと確認できます。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             if store.isEvaluatingCleanup {
                 HStack(spacing: 8) {

@@ -59,21 +59,25 @@ enum CleanupPolicy {
             cautions.append("アクセス日時は利用実態を完全には表しません。必要な保管資料でないか確認してください。")
         }
 
-        // Normalizing the Data-volume spelling only classifies a location; it
-        // never grants permission to delete through that alias.
-        let path = classificationPath(entry.url)
-        let home = classificationPath(homeDirectory)
-        let isDownload = isChild(path, of: home + "/Downloads")
-        let distributionExtensions: Set<String> = ["zip", "gz", "bz2", "xz", "tar", "tgz", "7z", "rar", "dmg", "pkg", "iso"]
-        if isOld && isDownload && distributionExtensions.contains(entry.url.pathExtension.lowercased()) {
-            categories.insert(.downloads)
-            reasons.append("Downloads内の古いアーカイブ・インストーラ")
-            cautions.append("インストール済みか、元データが別にあるか、再入手できるかは確認していません。")
-        }
-        if isOld && (isChild(path, of: home + "/Library/Caches") || isChild(path, of: home + "/Library/Logs")) {
-            categories.insert(.caches)
-            reasons.append("ユーザーLibrary内の古いキャッシュ・ログ")
-            cautions.append("関連アプリを閉じてください。キャッシュの再作成や診断用ログの消失に影響します。")
+        // Location categories apply only to old files, and standardizing a URL
+        // touches the filesystem, so skip it for the rest of a large inventory.
+        if isOld {
+            // Normalizing the Data-volume spelling only classifies a location; it
+            // never grants permission to delete through that alias.
+            let path = classificationPath(entry.url)
+            let home = classificationPath(homeDirectory)
+            let isDownload = isChild(path, of: home + "/Downloads")
+            let distributionExtensions: Set<String> = ["zip", "gz", "bz2", "xz", "tar", "tgz", "7z", "rar", "dmg", "pkg", "iso"]
+            if isDownload && distributionExtensions.contains(entry.url.pathExtension.lowercased()) {
+                categories.insert(.downloads)
+                reasons.append("Downloads内の古いアーカイブ・インストーラ")
+                cautions.append("インストール済みか、元データが別にあるか、再入手できるかは確認していません。")
+            }
+            if isChild(path, of: home + "/Library/Caches") || isChild(path, of: home + "/Library/Logs") {
+                categories.insert(.caches)
+                reasons.append("ユーザーLibrary内の古いキャッシュ・ログ")
+                cautions.append("関連アプリを閉じてください。キャッシュの再作成や診断用ログの消失に影響します。")
+            }
         }
         if entry.allocatedSize >= max(1, settings.minimumBytes) {
             categories.insert(.large)
