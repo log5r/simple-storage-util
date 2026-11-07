@@ -30,7 +30,8 @@ struct CleanupPolicyTests {
             metadata.st_mode = mode
             metadata.st_nlink = 1
             metadata.st_size = size
-            return StorageEntry(id: url.path, url: url, name: url.lastPathComponent,
+            return StorageEntry(name: url.lastPathComponent,
+                                parent: StoragePath(name: url.deletingLastPathComponent().path, parent: nil),
                                 isDirectory: mode & mode_t(S_IFMT) == mode_t(S_IFDIR),
                                 isSymbolicLink: mode & mode_t(S_IFMT) == mode_t(S_IFLNK),
                                 allocatedSize: size, logicalSize: size, modifiedAt: modified,

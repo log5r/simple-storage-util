@@ -65,6 +65,29 @@ struct StorageScannerTests {
         try expect(result.root.snapshot?.isRegularFile == false, "Directories must not be reported as regular files")
         print("PASS access/creation dates and exact destructive-operation snapshots")
 
+        // Paths are rebuilt from parent links and destructive operations act on them.
+        let pathRoot = fixture.appendingPathComponent("パス 検証", isDirectory: true)
+        let pathDirectory = pathRoot.appendingPathComponent("100% #a?b", isDirectory: true)
+        let decomposed = "カ\u{3099}イト\u{0301}.txt"
+        try fm.createDirectory(at: pathDirectory, withIntermediateDirectories: true)
+        for name in ["日本語 ファイル (1).txt", ".hidden name", "a:b;c&d=e+f.txt", decomposed] {
+            try Data([1]).write(to: pathDirectory.appendingPathComponent(name))
+        }
+        let pathResult = await StorageScanner.scan(url: pathRoot) { _ in }
+        try expect(pathResult.root.fileCount == 4, "Path fixture is incomplete")
+        for entry in flatten(pathResult.root) {
+            try expect(entry.snapshot != nil && FileSnapshot.read(at: entry.url) == entry.snapshot,
+                       "A rebuilt path must reach the scanned item: \(entry.path)")
+            try expect(entry.id == entry.path && entry.url.path == entry.path, "Entry identifiers must equal the path")
+        }
+        try expect(pathResult.root.url == pathRoot.standardizedFileURL, "The root path must not be rebuilt differently")
+        let filesystemRootTask = Task.detached { await StorageScanner.scan(url: URL(fileURLWithPath: "/")) { _ in } }
+        filesystemRootTask.cancel()
+        let filesystemRoot = await filesystemRootTask.value
+        try expect(filesystemRoot.root.path == "/" && filesystemRoot.root.name == "/", "The filesystem root keeps its own path")
+        try fm.removeItem(at: pathRoot)
+        print("PASS rebuilt paths reach scanned items")
+
         let hardlink = fixture.appendingPathComponent("hardlink.bin")
         try expect(link(visible.path, hardlink.path) == 0, "Could not create hardlink fixture")
         let withHardlink = await StorageScanner.scan(url: fixture) { _ in }

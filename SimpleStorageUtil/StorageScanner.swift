@@ -1,43 +1,89 @@
 import Foundation
 import Darwin
 
-/// A point-in-time view of a filesystem entry. Sizes are bytes, not rounded units.
-/// A class so the tree and the store's indexes share one copy of each entry.
-final class StorageEntry: Identifiable, Sendable {
-    let id: String
-    let url: URL
+/// A directory's place in the tree. Entries share these instead of each keeping
+/// a full path. A node without a parent holds an absolute path in `name`.
+final class StoragePath: Sendable {
     let name: String
-    let isDirectory: Bool
-    let isSymbolicLink: Bool
+    let parent: StoragePath?
+
+    init(name: String, parent: StoragePath?) {
+        self.name = name
+        self.parent = parent
+    }
+
+    func path(appending leaf: String? = nil) -> String {
+        var components = leaf.map { [$0] } ?? []
+        var node: StoragePath? = self
+        while let current = node {
+            components.append(current.name)
+            node = current.parent
+        }
+        var result = ""
+        result.reserveCapacity(components.reduce(0) { $0 + $1.utf8.count + 1 })
+        for component in components.reversed() {
+            if !result.isEmpty && result.utf8.last != UInt8(ascii: "/") { result.append("/") }
+            result.append(component)
+        }
+        return result
+    }
+}
+
+/// A point-in-time view of a filesystem entry. Sizes are bytes, not rounded units.
+/// A scan holds one of these per item, so paths and URLs are built on demand: at
+/// millions of items they would otherwise account for most of the app's memory.
+final class StorageEntry: Identifiable, Sendable {
+    let name: String
+    private let parent: StoragePath
     let allocatedSize: Int64
     let logicalSize: Int64
-    let modifiedAt: Date?
     let children: [StorageEntry]
     let fileCount: Int
+    let snapshot: FileSnapshot?
+    // Seconds since 1970, or NaN when absent. Half the size of Date?.
+    private let accessedSeconds: Double
+    private let modifiedSeconds: Double
+    private let createdSeconds: Double
+    let isDirectory: Bool
+    let isSymbolicLink: Bool
     /// False when this entry or part of its subtree could not be inspected.
     let isAccessible: Bool
-    let accessedAt: Date?
-    let createdAt: Date?
-    let snapshot: FileSnapshot?
 
-    init(id: String, url: URL, name: String, isDirectory: Bool, isSymbolicLink: Bool,
+    var id: String { path }
+    var path: String { parent.path(appending: name) }
+    var url: URL { URL(fileURLWithPath: path, isDirectory: isDirectory) }
+    /// The top of the path chain. Every scan creates its own, so comparing these
+    /// by identity tells whether two entries came from the same scan.
+    var scanAnchor: StoragePath {
+        var node = parent
+        while let next = node.parent { node = next }
+        return node
+    }
+    var accessedAt: Date? { Self.date(accessedSeconds) }
+    var modifiedAt: Date? { Self.date(modifiedSeconds) }
+    var createdAt: Date? { Self.date(createdSeconds) }
+
+    init(name: String, parent: StoragePath, isDirectory: Bool, isSymbolicLink: Bool,
          allocatedSize: Int64, logicalSize: Int64, modifiedAt: Date?, children: [StorageEntry],
          fileCount: Int, isAccessible: Bool, accessedAt: Date? = nil, createdAt: Date? = nil,
          snapshot: FileSnapshot? = nil) {
-        self.id = id
-        self.url = url
         self.name = name
+        self.parent = parent
         self.isDirectory = isDirectory
         self.isSymbolicLink = isSymbolicLink
         self.allocatedSize = allocatedSize
         self.logicalSize = logicalSize
-        self.modifiedAt = modifiedAt
+        self.modifiedSeconds = modifiedAt?.timeIntervalSince1970 ?? .nan
         self.children = children
         self.fileCount = fileCount
         self.isAccessible = isAccessible
-        self.accessedAt = accessedAt
-        self.createdAt = createdAt
+        self.accessedSeconds = accessedAt?.timeIntervalSince1970 ?? .nan
+        self.createdSeconds = createdAt?.timeIntervalSince1970 ?? .nan
         self.snapshot = snapshot
+    }
+
+    private static func date(_ seconds: Double) -> Date? {
+        seconds.isNaN ? nil : Date(timeIntervalSince1970: seconds)
     }
 }
 
@@ -163,8 +209,7 @@ enum StorageScanner {
         let rootURL = url.standardizedFileURL
         let scanner = Traversal(rootURL: rootURL, progress: progress)
         scanner.emitProgress(path: rootURL.path, force: true)
-        let root = scanner.visit(url: rootURL, parentDescriptor: AT_FDCWD,
-                                 entryName: rootURL.path, depth: 0)
+        let root = scanner.visitRoot()
         scanner.emitProgress(path: rootURL.path, force: true)
         return ScanResult(root: root, issues: scanner.finalIssues(), startedAt: started,
                           finishedAt: Date(), wasCancelled: Task.isCancelled)
@@ -206,11 +251,11 @@ private final class Traversal {
         return result
     }
 
-    func emitProgress(path: String, force: Bool = false) {
+    func emitProgress(path: @autoclosure () -> String, force: Bool = false) {
         let now = Date()
         guard force || now.timeIntervalSince(lastProgress) >= 0.15 else { return }
         lastProgress = now
-        progress(ScanProgress(filesScanned: filesScanned, bytesScanned: bytesScanned, currentPath: path))
+        progress(ScanProgress(filesScanned: filesScanned, bytesScanned: bytesScanned, currentPath: path()))
     }
 
     private func recordIssue(path: String, message: String, kind: ScanIssueKind = .other) {
@@ -237,13 +282,12 @@ private final class Traversal {
                     kind: code == EACCES || code == EPERM ? .permissionDenied : .other)
     }
 
-    private func entry(url: URL, metadata: stat? = nil, children: [StorageEntry] = [],
+    private func entry(name: String, parent: StoragePath, metadata: stat? = nil, children: [StorageEntry] = [],
                        allocated: Int64 = 0, logical: Int64 = 0, count: Int = 0,
                        accessible: Bool = false) -> StorageEntry {
         let mode = metadata.map { $0.st_mode & mode_t(S_IFMT) }
         let date = metadata.flatMap { FileTimestamp.date($0.st_mtimespec) }
-        return StorageEntry(id: url.path, url: url,
-                            name: url.path == "/" ? "/" : url.lastPathComponent,
+        return StorageEntry(name: name, parent: parent,
                             isDirectory: mode == mode_t(S_IFDIR),
                             isSymbolicLink: mode == mode_t(S_IFLNK), allocatedSize: allocated,
                             logicalSize: logical, modifiedAt: date, children: children,
@@ -256,7 +300,10 @@ private final class Traversal {
     /// An explicit heap stack avoids exhausting the small stack of a cooperative
     /// concurrency worker when a directory tree has many levels.
     private final class DirectoryFrame {
-        let url: URL
+        let name: String
+        let parent: StoragePath
+        /// This directory's own location, shared by everything inside it.
+        let location: StoragePath
         let metadata: stat
         let descriptor: Int32
         var directory: UnsafeMutablePointer<DIR>?
@@ -266,8 +313,11 @@ private final class Traversal {
         var fileCount = 0
         var accessible = true
 
-        init(url: URL, metadata: stat, descriptor: Int32, directory: UnsafeMutablePointer<DIR>, allocated: Int64) {
-            self.url = url
+        init(name: String, parent: StoragePath, metadata: stat, descriptor: Int32,
+             directory: UnsafeMutablePointer<DIR>, allocated: Int64) {
+            self.name = name
+            self.parent = parent
+            location = StoragePath(name: name, parent: parent)
             self.metadata = metadata
             self.descriptor = descriptor
             self.directory = directory
@@ -295,8 +345,11 @@ private final class Traversal {
         case directory(DirectoryFrame)
     }
 
-    func visit(url: URL, parentDescriptor: Int32, entryName: String, depth: Int) -> StorageEntry {
-        let initial = inspect(url: url, parentDescriptor: parentDescriptor, entryName: entryName, depth: depth)
+    func visitRoot() -> StorageEntry {
+        let isFilesystemRoot = rootURL.path == "/"
+        let parent = StoragePath(name: isFilesystemRoot ? "" : rootURL.deletingLastPathComponent().path, parent: nil)
+        let initial = inspect(name: isFilesystemRoot ? "/" : rootURL.lastPathComponent, parent: parent,
+                              parentDescriptor: AT_FDCWD, entryName: rootURL.path, depth: 0)
         guard case let .directory(root) = initial else {
             if case let .entry(result) = initial { return result }
             preconditionFailure("Unexpected scan state")
@@ -314,10 +367,8 @@ private final class Traversal {
                         }
                     }
                     if name == "." || name == ".." { continue }
-                    let childURL = frame.url.appendingPathComponent(name, isDirectory: pointer.pointee.d_type == DT_DIR)
-                    let outcome = autoreleasepool {
-                        inspect(url: childURL, parentDescriptor: frame.descriptor, entryName: name, depth: stack.count)
-                    }
+                    let outcome = inspect(name: name, parent: frame.location, parentDescriptor: frame.descriptor,
+                                          entryName: name, depth: stack.count)
                     switch outcome {
                     case let .entry(child): frame.append(child)
                     case let .directory(childFrame): stack.append(childFrame)
@@ -327,7 +378,7 @@ private final class Traversal {
                 let errorCode = errno
                 if errorCode != 0 {
                     frame.accessible = false
-                    recordPOSIXIssue(path: frame.url.path, code: errorCode)
+                    recordPOSIXIssue(path: frame.location.path(), code: errorCode)
                 }
             }
             stack.removeLast()
@@ -336,7 +387,8 @@ private final class Traversal {
                 if $0.allocatedSize == $1.allocatedSize { return $0.name.localizedStandardCompare($1.name) == .orderedAscending }
                 return $0.allocatedSize > $1.allocatedSize
             }
-            let completed = entry(url: frame.url, metadata: frame.metadata, children: frame.children,
+            let completed = entry(name: frame.name, parent: frame.parent,
+                                  metadata: frame.metadata, children: frame.children,
                                   allocated: frame.allocated, logical: frame.logical,
                                   count: frame.fileCount, accessible: frame.accessible)
             if let parent = stack.last { parent.append(completed) }
@@ -345,22 +397,24 @@ private final class Traversal {
         preconditionFailure("Scanner must produce a root entry")
     }
 
-    private func inspect(url: URL, parentDescriptor: Int32, entryName: String, depth: Int) -> VisitOutcome {
-        guard !Task.isCancelled else { return .entry(entry(url: url)) }
+    private func inspect(name: String, parent: StoragePath, parentDescriptor: Int32,
+                         entryName: String, depth: Int) -> VisitOutcome {
+        func path() -> String { parent.path(appending: name) }
+        guard !Task.isCancelled else { return .entry(entry(name: name, parent: parent)) }
         var metadata = stat()
         // Relative fstatat/openat prevent a renamed or replaced ancestor from making
         // traversal follow a symlink into an unintended directory.
         guard entryName.withCString({ fstatat(parentDescriptor, $0, &metadata, AT_SYMLINK_NOFOLLOW) }) == 0 else {
             let errorCode = errno
-            recordPOSIXIssue(path: url.path, code: errorCode)
-            return .entry(entry(url: url))
+            recordPOSIXIssue(path: path(), code: errorCode)
+            return .entry(entry(name: name, parent: parent))
         }
         let mode = metadata.st_mode & mode_t(S_IFMT)
         let isDirectory = mode == mode_t(S_IFDIR)
         if rootDevice == nil { rootDevice = metadata.st_dev }
         guard metadata.st_dev == rootDevice else {
-            recordIssue(path: url.path, message: "別のボリュームのため省略しました。このフォルダを個別に選択して解析できます。")
-            return .entry(entry(url: url, metadata: metadata))
+            recordIssue(path: path(), message: "別のボリュームのため省略しました。このフォルダを個別に選択して解析できます。")
+            return .entry(entry(name: name, parent: parent, metadata: metadata))
         }
 
         let identity = FileIdentity(device: metadata.st_dev, inode: metadata.st_ino)
@@ -373,18 +427,18 @@ private final class Traversal {
         if !isDirectory {
             filesScanned += 1
             bytesScanned += ownAllocated
-            emitProgress(path: url.path)
-            return .entry(entry(url: url, metadata: metadata, allocated: ownAllocated,
+            emitProgress(path: path())
+            return .entry(entry(name: name, parent: parent, metadata: metadata, allocated: ownAllocated,
                                 logical: max(0, Int64(metadata.st_size)), count: 1, accessible: true))
         }
 
         guard visitedDirectories.insert(identity).inserted else {
-            recordIssue(path: url.path, message: "同じディレクトリをすでに集計したため、重複する経路を省略しました。")
-            return .entry(entry(url: url, metadata: metadata))
+            recordIssue(path: path(), message: "同じディレクトリをすでに集計したため、重複する経路を省略しました。")
+            return .entry(entry(name: name, parent: parent, metadata: metadata))
         }
         guard depth < maximumDepth else {
-            recordIssue(path: url.path, message: "フォルダの階層が深いため省略しました。このフォルダを個別に解析してください。")
-            return .entry(entry(url: url, metadata: metadata))
+            recordIssue(path: path(), message: "フォルダの階層が深いため省略しました。このフォルダを個別に解析してください。")
+            return .entry(entry(name: name, parent: parent, metadata: metadata))
         }
 
         let descriptor = entryName.withCString {
@@ -392,26 +446,26 @@ private final class Traversal {
         }
         guard descriptor >= 0 else {
             let errorCode = errno
-            recordPOSIXIssue(path: url.path, code: errorCode)
-            return .entry(entry(url: url, metadata: metadata))
+            recordPOSIXIssue(path: path(), code: errorCode)
+            return .entry(entry(name: name, parent: parent, metadata: metadata))
         }
         // Validate that the directory didn't change between fstatat and openat.
         var openedMetadata = stat()
         guard fstat(descriptor, &openedMetadata) == 0,
               openedMetadata.st_dev == metadata.st_dev, openedMetadata.st_ino == metadata.st_ino else {
             close(descriptor)
-            recordIssue(path: url.path, message: "スキャン中に項目が変更されたため省略しました。再スキャンしてください。")
-            return .entry(entry(url: url, metadata: metadata))
+            recordIssue(path: path(), message: "スキャン中に項目が変更されたため省略しました。再スキャンしてください。")
+            return .entry(entry(name: name, parent: parent, metadata: metadata))
         }
         guard let directory = fdopendir(descriptor) else {
             let errorCode = errno
             close(descriptor)
-            recordPOSIXIssue(path: url.path, code: errorCode)
-            return .entry(entry(url: url, metadata: metadata))
+            recordPOSIXIssue(path: path(), code: errorCode)
+            return .entry(entry(name: name, parent: parent, metadata: metadata))
         }
         bytesScanned += ownAllocated
-        emitProgress(path: url.path)
-        return .directory(DirectoryFrame(url: url, metadata: metadata, descriptor: descriptor,
+        emitProgress(path: path())
+        return .directory(DirectoryFrame(name: name, parent: parent, metadata: metadata, descriptor: descriptor,
                                          directory: directory, allocated: ownAllocated))
     }
 }

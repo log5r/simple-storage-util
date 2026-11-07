@@ -20,19 +20,39 @@ enum CleanupFilter: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// All that is kept per candidate. Reasons and cautions are built only for shown rows.
+struct CleanupCategories: OptionSet, Sendable {
+    let rawValue: UInt8
+
+    static let old = CleanupCategories(rawValue: 1 << 0)
+    static let downloads = CleanupCategories(rawValue: 1 << 1)
+    static let caches = CleanupCategories(rawValue: 1 << 2)
+    static let large = CleanupCategories(rawValue: 1 << 3)
+
+    func matches(_ filter: CleanupFilter) -> Bool {
+        switch filter {
+        case .all: return true
+        case .old: return contains(.old)
+        case .downloads: return contains(.downloads)
+        case .caches: return contains(.caches)
+        case .large: return contains(.large)
+        }
+    }
+}
+
 struct CleanupAssessment: Sendable {
     let reasons: [String]
     let cautions: [String]
-    private let categories: Set<CleanupFilter>
+    let categories: CleanupCategories
 
-    fileprivate init(reasons: [String], cautions: [String], categories: Set<CleanupFilter>) {
+    fileprivate init(reasons: [String], cautions: [String], categories: CleanupCategories) {
         self.reasons = reasons
         self.cautions = cautions
         self.categories = categories
     }
 
     func matches(filter: CleanupFilter) -> Bool {
-        filter == .all || categories.contains(filter)
+        categories.matches(filter)
     }
 }
 
@@ -45,7 +65,7 @@ enum CleanupPolicy {
               entry.snapshot?.isRegularFile == true else { return nil }
         var reasons: [String] = []
         var cautions: [String] = []
-        var categories = Set<CleanupFilter>()
+        var categories = CleanupCategories()
 
         let dates = [entry.accessedAt, entry.modifiedAt, entry.createdAt]
         let threshold = now.addingTimeInterval(-Double(max(1, settings.unusedDays)) * 86_400)

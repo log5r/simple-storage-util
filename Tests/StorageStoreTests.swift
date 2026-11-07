@@ -99,6 +99,18 @@ struct StorageStoreTests {
         try expect(store.canGoBack, "Nested directory should allow going back")
         try expect(store.breadcrumbs.map(\.name) == ["Downloads", "Nested"], "Breadcrumbs must preserve hierarchy")
         try expect(store.visibleEntries.map(\.name) == ["Large.bin"], "Navigation must show only direct children")
+        store.selectedEntryID = directory.id + "/Large.bin"
+        try expect(store.selectedEntry?.name == "Large.bin", "A nested selection must resolve through the tree")
+        store.selectedEntryID = directory.id + "/Absent.bin"
+        try expect(store.selectedEntry == nil, "An unknown path must not resolve to an ancestor")
+        store.selectedEntryID = downloads.standardizedFileURL.path + "-sibling/Nested"
+        try expect(store.selectedEntry == nil, "A sibling sharing the root's prefix is outside the scan")
+        store.selectedEntryID = nil
+        store.scan()
+        try expect(store.result == nil && store.isScanning && store.largestFiles.isEmpty && store.currentDirectory == nil,
+                   "A rescan must release the previous results before traversing")
+        try await waitUntilFinished(store)
+        try expect(store.breadcrumbs.map(\.name) == ["Downloads", "Nested"], "A rescan must keep the current folder")
         store.goBack()
         try expect(!store.canGoBack, "Root must not navigate beyond scan scope")
         store.searchText = "SMALL"
@@ -391,7 +403,24 @@ struct StorageStoreTests {
                    "Cleanup candidates must include files outside the largest-2,000 list")
         try expect(manyStore.visibleCleanupEntries.count == 2_000 && manyStore.matchingCleanupCount == 5_005,
                    "The table must be bounded while the total keeps every candidate")
-        // Ties sort by path, so this file is outside the 2,000 rows shown first.
+        guard let previousScanEntry = manyStore.visibleCleanupEntries.first else {
+            throw StoreTestFailure.assertion("Expected a cleanup candidate")
+        }
+        manyStore.scan()
+        try await waitUntilFinished(manyStore)
+        manyStore.prepareTrash([previousScanEntry])
+        try expect(manyStore.pendingTrashPlan == nil && manyStore.errorMessage != nil,
+                   "An entry from an earlier scan must not reach review, even at an unchanged path")
+        manyStore.errorMessage = nil
+        guard let currentEntry = manyStore.visibleCleanupEntries.first else {
+            throw StoreTestFailure.assertion("Expected a rescanned cleanup candidate")
+        }
+        manyStore.prepareTrash([currentEntry])
+        guard let currentPlanID = manyStore.pendingTrashPlan?.id else {
+            throw StoreTestFailure.assertion("An entry from the current scan must reach review")
+        }
+        manyStore.cancelTrashConfirmation(planID: currentPlanID)
+        // Equal sizes keep the folder's natural order, so this file is outside the 2,000 rows shown first.
         manyStore.searchText = "file-4999.bin"
         try await waitUntilFinished(manyStore)
         try expect(manyStore.matchingCleanupCount == 1 && manyStore.visibleCleanupEntries.first?.name == "file-4999.bin",

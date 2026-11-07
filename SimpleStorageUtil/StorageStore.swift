@@ -49,19 +49,20 @@ struct RestoreOutcome: Identifiable {
 
 private struct CleanupIndex: Sendable {
     let entries: [StorageEntry]
-    let assessments: [String: CleanupAssessment]
+    /// Parallel to `entries`.
+    let categories: [CleanupCategories]
 
     static func build(files: [StorageEntry], settings: CleanupSettings, now: Date, home: URL) -> CleanupIndex {
         var entries: [StorageEntry] = []
-        var assessments: [String: CleanupAssessment] = [:]
+        var categories: [CleanupCategories] = []
         for entry in files {
             if Task.isCancelled { break }
             if let assessment = CleanupPolicy.assess(entry, settings: settings, now: now, homeDirectory: home) {
                 entries.append(entry)
-                assessments[entry.id] = assessment
+                categories.append(assessment.categories)
             }
         }
-        return CleanupIndex(entries: entries, assessments: assessments)
+        return CleanupIndex(entries: entries, categories: categories)
     }
 }
 
@@ -70,15 +71,15 @@ private struct CleanupMatches: Sendable {
     let visible: [StorageEntry]
     let count: Int
 
-    static func build(entries: [StorageEntry], assessments: [String: CleanupAssessment],
+    static func build(entries: [StorageEntry], categories: [CleanupCategories],
                       filter: CleanupFilter, query: String) -> CleanupMatches {
         var visible: [StorageEntry] = []
         var count = 0
-        for entry in entries {
+        for (entry, category) in zip(entries, categories) {
             if Task.isCancelled { break }
-            guard filter == .all || assessments[entry.id]?.matches(filter: filter) == true else { continue }
+            guard category.matches(filter) else { continue }
             guard query.isEmpty || entry.name.localizedCaseInsensitiveContains(query)
-                || entry.url.path.localizedCaseInsensitiveContains(query) else { continue }
+                || entry.path.localizedCaseInsensitiveContains(query) else { continue }
             count += 1
             if visible.count < StorageStore.displayedRowLimit { visible.append(entry) }
         }
@@ -92,35 +93,38 @@ private struct CleanupDisplayEligibility {
 
 private struct IndexedScan: Sendable {
     let result: ScanResult
-    let entries: [String: StorageEntry]
     let largestFiles: [StorageEntry]
     let allFiles: [StorageEntry]
     let systemData: [StorageEntry]
 
     static func build(_ result: ScanResult) -> IndexedScan {
-        var entries: [String: StorageEntry] = [:]
         var files: [StorageEntry] = []
         var candidates: [StorageEntry] = []
         var pending = [result.root]
         while let entry = pending.popLast() {
-            entries[entry.id] = entry
             if entry.isDirectory {
                 if isSystemDataLocation(entry.url) { candidates.append(entry) }
-                pending.append(contentsOf: entry.children)
+                pending.append(contentsOf: entry.children.reversed())
             } else if !entry.isSymbolicLink {
                 files.append(entry)
             }
         }
-        files.sort(by: sizeOrder)
+        // Equal sizes are common and building paths to compare them dominated
+        // indexing, so ties keep the tree order the walk above produced.
+        let order = files.indices.sorted {
+            let (lhs, rhs) = (files[$0].allocatedSize, files[$1].allocatedSize)
+            return lhs == rhs ? $0 < $1 : lhs > rhs
+        }
+        files = order.map { files[$0] }
         // Each candidate is a distinct location; ancestors would count the same bytes twice.
-        candidates.sort { $0.url.path.count < $1.url.path.count }
+        candidates.sort { $0.path.count < $1.path.count }
         var distinct: [StorageEntry] = []
         for candidate in candidates {
-            if !distinct.contains(where: { candidate.url.path.hasPrefix($0.url.path + "/") }) {
+            if !distinct.contains(where: { candidate.path.hasPrefix($0.path + "/") }) {
                 distinct.append(candidate)
             }
         }
-        return IndexedScan(result: result, entries: entries,
+        return IndexedScan(result: result,
                            largestFiles: Array(files.prefix(StorageStore.displayedRowLimit)),
                            allFiles: files,
                            systemData: distinct.sorted(by: sizeOrder))
@@ -128,7 +132,6 @@ private struct IndexedScan: Sendable {
 
     static func sizeOrder(_ lhs: StorageEntry, _ rhs: StorageEntry) -> Bool {
         if lhs.allocatedSize != rhs.allocatedSize { return lhs.allocatedSize > rhs.allocatedSize }
-        // Equal sizes are common, and localized comparison dominated indexing at this scale.
         return lhs.id < rhs.id
     }
 
@@ -166,7 +169,12 @@ final class StorageStore: ObservableObject {
 
     @Published var rootURL = FileManager.default.homeDirectoryForCurrentUser
     @Published private(set) var volume: VolumeInfo?
-    @Published private(set) var result: ScanResult?
+    @Published private(set) var result: ScanResult? {
+        didSet {
+            resolvedSelection = nil
+            resolvedDirectory = nil
+        }
+    }
     @Published private(set) var progress = ScanProgress(filesScanned: 0, bytesScanned: 0, currentPath: "")
     @Published private(set) var isScanning = false
     @Published private(set) var isCancelling = false
@@ -228,9 +236,13 @@ final class StorageStore: ObservableObject {
     @Published private(set) var restoreProgress = 0
     @Published private(set) var restoreHistoryError: String?
 
-    private var entryIndex: [String: StorageEntry] = [:]
     private var allFiles: [StorageEntry] = []
-    private var cleanupAssessments: [String: CleanupAssessment] = [:]
+    /// Parallel to `cleanupEntries`.
+    private var cleanupCategories: [CleanupCategories] = []
+    private var selectedCleanupEntries: [String: StorageEntry] = [:]
+    // Views read these many times per update, and a lookup scans whole directories.
+    private var resolvedSelection: (id: String, entry: StorageEntry?)?
+    private var resolvedDirectory: (id: String, chain: [StorageEntry])?
     private var cleanupDisplayEligibility: [String: CleanupDisplayEligibility] = [:]
     private var cleanupTask: Task<CleanupIndex, Never>?
     private var cleanupFilterTask: Task<CleanupMatches, Never>?
@@ -270,24 +282,50 @@ final class StorageStore: ObservableObject {
     }
 
     var selectedEntry: StorageEntry? {
-        selectedEntryID.flatMap { entryIndex[$0] }
+        guard let id = selectedEntryID else { return nil }
+        if let resolved = resolvedSelection, resolved.id == id { return resolved.entry }
+        let entry = entryChain(toID: id).last
+        resolvedSelection = (id, entry)
+        return entry
     }
 
     var currentDirectory: StorageEntry? {
-        currentDirectoryID.flatMap { entryIndex[$0] } ?? result?.root
+        currentDirectoryChain.last ?? result?.root
     }
 
     var breadcrumbs: [StorageEntry] {
-        guard let root = result?.root, let current = currentDirectory else { return [] }
-        var chain = [current]
-        var path = current.url.deletingLastPathComponent().path
-        while current.id != root.id, path != "/", path.count >= root.url.path.count {
-            if let ancestor = entryIndex[path] { chain.append(ancestor) }
-            if path == root.url.path { break }
-            path = URL(fileURLWithPath: path).deletingLastPathComponent().path
+        guard let root = result?.root else { return [] }
+        let chain = currentDirectoryChain
+        return chain.isEmpty ? [root] : chain
+    }
+
+    private var currentDirectoryChain: [StorageEntry] {
+        guard let id = currentDirectoryID else { return [] }
+        if let resolved = resolvedDirectory, resolved.id == id { return resolved.chain }
+        let chain = entryChain(toID: id)
+        resolvedDirectory = (id, chain)
+        return chain
+    }
+
+    /// The entries from the root down to `id`, or empty when the scan doesn't contain it.
+    /// Checks bytes as well because String equality matches differently normalized names.
+    private func entryChain(toID id: String) -> [StorageEntry] {
+        guard let root = result?.root else { return [] }
+        let rootPath = root.path
+        if id == rootPath { return [root] }
+        let prefix = rootPath == "/" ? rootPath : rootPath + "/"
+        guard id.utf8.starts(with: prefix.utf8) else { return [] }
+        var chain = [root]
+        var current = root
+        for component in id.utf8.dropFirst(prefix.utf8.count).split(separator: UInt8(ascii: "/")) {
+            let name = String(Substring(component))
+            guard let next = current.children.first(where: { $0.name == name && $0.name.utf8.elementsEqual(component) }) else {
+                return []
+            }
+            chain.append(next)
+            current = next
         }
-        if chain.last?.id != root.id { chain.append(root) }
-        return chain.reversed()
+        return chain
     }
 
     var visibleEntries: [StorageEntry] {
@@ -301,7 +339,7 @@ final class StorageStore: ObservableObject {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         if query.isEmpty { return entries }
         return entries.filter {
-            $0.name.localizedCaseInsensitiveContains(query) || $0.url.path.localizedCaseInsensitiveContains(query)
+            $0.name.localizedCaseInsensitiveContains(query) || $0.path.localizedCaseInsensitiveContains(query)
         }
     }
 
@@ -330,17 +368,9 @@ final class StorageStore: ObservableObject {
         volume = VolumeInfo.read(at: destination)
         selectedEntryID = nil
         clearCleanupSelection()
+        // Holding the previous results through the new scan would double peak memory.
+        clearInventory()
         if changedRoot {
-            Self.releaseInBackground(inventory)
-            result = nil
-            entryIndex.removeAll()
-            largestFiles = []
-            systemDataEntries = []
-            allFiles = []
-            cleanupEntries = []
-            visibleCleanupEntries = []
-            matchingCleanupCount = 0
-            cleanupAssessments = [:]
             currentDirectoryID = nil
             searchText = ""
         }
@@ -365,14 +395,12 @@ final class StorageStore: ObservableObject {
         Task { [weak self] in
             let indexed = await worker.value
             guard let self, self.scanID == identifier else { return }
-            Self.releaseInBackground(self.inventory)
-            self.entryIndex = indexed.entries
             self.largestFiles = indexed.largestFiles
             self.systemDataEntries = indexed.systemData
             self.allFiles = indexed.allFiles
             self.result = indexed.result
             self.rebuildCleanupCandidates()
-            if self.currentDirectoryID.flatMap({ indexed.entries[$0] }) == nil {
+            if self.currentDirectoryChain.isEmpty {
                 self.currentDirectoryID = indexed.result.root.id
             }
             self.volume = VolumeInfo.read(at: destination)
@@ -506,17 +534,17 @@ final class StorageStore: ObservableObject {
         let identifier = UUID()
         cleanupID = identifier
         let entries = cleanupEntries
-        let assessments = cleanupAssessments
+        let categories = cleanupCategories
         let filter = cleanupFilter
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard entries.count > Self.synchronousFilterLimit else {
-            applyCleanupMatches(CleanupMatches.build(entries: entries, assessments: assessments,
+            applyCleanupMatches(CleanupMatches.build(entries: entries, categories: categories,
                                                      filter: filter, query: query))
             return
         }
         isEvaluatingCleanup = true
         let worker = Task.detached(priority: .userInitiated) {
-            CleanupMatches.build(entries: entries, assessments: assessments, filter: filter, query: query)
+            CleanupMatches.build(entries: entries, categories: categories, filter: filter, query: query)
         }
         cleanupFilterTask = worker
         Task { [weak self] in
@@ -534,11 +562,14 @@ final class StorageStore: ObservableObject {
     }
 
     var selectedCleanupBytes: Int64 {
-        selectedCleanupIDs.reduce(0) { $0 + (entryIndex[$1]?.allocatedSize ?? 0) }
+        selectedCleanupEntries.values.reduce(0) { $0 + $1.allocatedSize }
     }
 
+    /// Built on demand: only displayed rows need the text, and the policy is deterministic.
     func cleanupAssessment(for entry: StorageEntry) -> CleanupAssessment? {
-        cleanupAssessments[entry.id]
+        guard let result else { return nil }
+        return CleanupPolicy.assess(entry, settings: cleanupSettings, now: result.finishedAt,
+                                    homeDirectory: homeDirectory)
     }
 
     private func rebuildCleanupCandidates() {
@@ -547,7 +578,7 @@ final class StorageStore: ObservableObject {
         cleanupFilterTask?.cancel()
         let identifier = UUID()
         cleanupID = identifier
-        cleanupAssessments = [:]
+        cleanupCategories = []
         cleanupDisplayEligibility = [:]
         cleanupEntries = []
         visibleCleanupEntries = []
@@ -568,7 +599,7 @@ final class StorageStore: ObservableObject {
         Task { [weak self] in
             let index = await worker.value
             guard let self, self.cleanupID == identifier else { return }
-            self.cleanupAssessments = index.assessments
+            self.cleanupCategories = index.categories
             self.cleanupEntries = index.entries
             self.cleanupTask = nil
             self.refreshVisibleCleanupEntries()
@@ -577,21 +608,25 @@ final class StorageStore: ObservableObject {
 
     func clearCleanupSelection() {
         selectedCleanupIDs.removeAll()
+        selectedCleanupEntries.removeAll()
         // A changed scope must never retain an old confirmation.
         pendingTrashPlan = nil
     }
 
     func toggleCleanupSelection(_ entry: StorageEntry) {
         guard !isTrashing, !isRestoring, !isScanning, !isEvaluatingCleanup, pendingTrashPlan == nil else { return }
-        if selectedCleanupIDs.contains(entry.id) {
-            selectedCleanupIDs.remove(entry.id)
-        } else if cleanupAssessments[entry.id]?.matches(filter: cleanupFilter) == true,
-                  visibleCleanupEntries.contains(where: { $0.id == entry.id }) {
+        let id = entry.id
+        if selectedCleanupIDs.contains(id) {
+            selectedCleanupIDs.remove(id)
+            selectedCleanupEntries.removeValue(forKey: id)
+        } else if cleanupAssessment(for: entry)?.matches(filter: cleanupFilter) == true,
+                  visibleCleanupEntries.contains(where: { $0.id == id }) {
             if let reason = trashRestriction(entry) {
-                cleanupDisplayEligibility[entry.id] = CleanupDisplayEligibility(reason: reason)
+                cleanupDisplayEligibility[id] = CleanupDisplayEligibility(reason: reason)
                 errorMessage = reason
             } else {
-                selectedCleanupIDs.insert(entry.id)
+                selectedCleanupIDs.insert(id)
+                selectedCleanupEntries[id] = entry
             }
         }
     }
@@ -625,14 +660,15 @@ final class StorageStore: ObservableObject {
     }
 
     func prepareCleanupTrash() {
-        prepareTrash(selectedCleanupIDs.compactMap { entryIndex[$0] }
-            .sorted { $0.url.path.localizedStandardCompare($1.url.path) == .orderedAscending })
+        prepareTrash(selectedCleanupEntries.values
+            .sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending })
     }
 
     func prepareTrash(_ entries: [StorageEntry]) {
         guard !isScanning, !isTrashing, !isRestoring, pendingTrashPlan == nil, let result else { return }
         guard !entries.isEmpty else { return }
-        guard entries.allSatisfy({ entryIndex[$0.id] != nil }) else {
+        let anchor = result.root.scanAnchor
+        guard entries.allSatisfy({ $0.scanAnchor === anchor }) else {
             errorMessage = "現在の解析にない項目が含まれています。もう一度分析してください。"
             return
         }
@@ -669,6 +705,7 @@ final class StorageStore: ObservableObject {
         // Copy the reviewed plan before dismissing the sheet or changing selection.
         pendingTrashPlan = nil
         selectedCleanupIDs.removeAll()
+        selectedCleanupEntries.removeAll()
         selectedEntryID = nil
         isTrashing = true
         trashProgress = 0
@@ -798,27 +835,25 @@ final class StorageStore: ObservableObject {
         // Restoring after relaunch does not imply permission to start a new scan
         // of the default home directory. Refresh only an existing inventory.
         let hadInventory = result != nil
-        Self.releaseInBackground(inventory)
+        clearInventory()
+        if hadInventory { scan() }
+    }
+
+    /// Freeing millions of entries takes seconds, so the main actor must not hold
+    /// the last reference.
+    private func clearInventory() {
+        Self.releaseInBackground((result, allFiles, largestFiles, systemDataEntries,
+                                  cleanupEntries, visibleCleanupEntries))
         result = nil
-        entryIndex = [:]
         allFiles = []
         largestFiles = []
         systemDataEntries = []
         cleanupEntries = []
+        cleanupCategories = []
         visibleCleanupEntries = []
         matchingCleanupCount = 0
-        cleanupAssessments = [:]
-        if hadInventory { scan() }
     }
 
-    /// Everything that keeps scanned entries alive.
-    private var inventory: some Sendable {
-        (result, entryIndex, allFiles, largestFiles, systemDataEntries,
-         cleanupEntries, visibleCleanupEntries, cleanupAssessments)
-    }
-
-    /// Freeing millions of entries takes seconds, so the main actor must not hold
-    /// the last reference. Callers clear their own references right after this call.
     private nonisolated static func releaseInBackground(_ inventory: some Sendable) {
         Task.detached(priority: .utility) {
             // Wait for the caller's turn to end before dropping the last reference.
