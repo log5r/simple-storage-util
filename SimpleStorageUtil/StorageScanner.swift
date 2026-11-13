@@ -29,6 +29,13 @@ final class StoragePath: Sendable {
     }
 }
 
+/// Whether the captured bytes describe all, some, or none of an item's contents.
+enum StorageSizeStatus: Sendable {
+    case complete
+    case partial
+    case unknown
+}
+
 /// A point-in-time view of a filesystem entry. Sizes are bytes, not rounded units.
 /// A scan holds one of these per item, so paths and URLs are built on demand: at
 /// millions of items they would otherwise account for most of the app's memory.
@@ -48,6 +55,9 @@ final class StorageEntry: Identifiable, Sendable {
     let isSymbolicLink: Bool
     /// False when this entry or part of its subtree could not be inspected.
     let isAccessible: Bool
+    /// A directory's own allocation is not evidence that its contents were read.
+    /// Stored at construction so presenting a size never walks the subtree.
+    let sizeStatus: StorageSizeStatus
 
     var id: String { path }
     var path: String { parent.path(appending: name) }
@@ -78,6 +88,13 @@ final class StorageEntry: Identifiable, Sendable {
         self.children = children
         self.fileCount = fileCount
         self.isAccessible = isAccessible
+        if isAccessible {
+            self.sizeStatus = .complete
+        } else {
+            // Successful empty directories and zero-byte files are measured,
+            // while a tree containing only unreadable entries remains unknown.
+            self.sizeStatus = children.contains { $0.sizeStatus != .unknown } ? .partial : .unknown
+        }
         self.accessedSeconds = accessedAt?.timeIntervalSince1970 ?? .nan
         self.createdSeconds = createdAt?.timeIntervalSince1970 ?? .nan
         self.snapshot = snapshot

@@ -97,6 +97,8 @@ struct StorageStoreTests {
         try await waitUntilFinished(store)
         try expect(store.permissionIssues.isEmpty && !store.showAccessGuide, "Successful scans must not show a permission guide")
         try expect(store.result?.root.url.path == downloads.standardizedFileURL.path, "Result must use selected root")
+        try expect(store.unaccountedVolumeBytes == nil,
+                   "A real folder scan must not be mistaken for a full-volume scan")
         try expect(store.visibleEntries.count == 3, "Overview should contain the direct children")
         guard let directory = store.visibleEntries.first(where: { $0.name == "Nested" }) else {
             throw StoreTestFailure.assertion("Nested directory is absent")
@@ -127,11 +129,50 @@ struct StorageStoreTests {
         try expect(!store.visibleEntries.contains { $0.isSymbolicLink }, "Large files must exclude symlinks")
         print("PASS store scan, navigation, breadcrumbs, search and sorting")
 
+        // Inject only capacity metadata; traversal still uses a private fixture.
+        // This exercises full-volume state without scanning the user's disk.
+        var volumeSnapshot: VolumeInfo? = VolumeInfo(name: "Fixture", totalBytes: 2_000_000,
+                                                    availableBytes: 500_000,
+                                                    volumeRootPath: downloads.standardizedFileURL.path)
+        let volumeStore = StorageStore(homeDirectory: home, checkFullDiskAccess: { .granted },
+                                       readVolume: { _ in volumeSnapshot })
+        try expect(volumeStore.unaccountedVolumeBytes == nil, "An idle store must not invent a scan estimate")
+        volumeStore.scan(url: downloads)
+        try expect(volumeStore.unaccountedVolumeBytes == nil, "An in-progress scan must not show a residual")
+        volumeSnapshot = VolumeInfo(name: "Fixture", totalBytes: 3_000_000, availableBytes: 500_000,
+                                    volumeRootPath: downloads.standardizedFileURL.path)
+        try await waitUntilFinished(volumeStore)
+        try expect(volumeStore.unaccountedVolumeBytes == 2_500_000 - volumeStore.scannedBytes,
+                   "The estimate must use the refreshed capacity after traversal")
+        volumeStore.scan(url: nested)
+        try await waitUntilFinished(volumeStore)
+        try expect(volumeStore.unaccountedVolumeBytes == nil,
+                   "A subfolder scan must not display the rest of its volume as unreadable contents")
+        volumeSnapshot = nil
+        volumeStore.scan(url: downloads)
+        try await waitUntilFinished(volumeStore)
+        try expect(volumeStore.volume == nil && volumeStore.unaccountedVolumeBytes == nil,
+                   "A failed capacity read must clear the previous estimate")
+        volumeSnapshot = VolumeInfo(name: "Fixture", totalBytes: 100, availableBytes: 0,
+                                    volumeRootPath: downloads.standardizedFileURL.path)
+        volumeStore.scan(url: downloads)
+        try await waitUntilFinished(volumeStore)
+        try expect(volumeStore.unaccountedVolumeBytes == nil,
+                   "Measured allocations exceeding OS usage must not be presented as zero unaccounted bytes")
+        print("PASS volume estimate lifecycle, refreshed capacity, folder scope, read failures and negative residuals")
+
         let cancellationRoot = fixture.appendingPathComponent("cancel", isDirectory: true)
         try fm.createDirectory(at: cancellationRoot, withIntermediateDirectories: true)
         for index in 0..<500 {
             try Data([0]).write(to: cancellationRoot.appendingPathComponent("\(index).bin"))
         }
+        volumeSnapshot = VolumeInfo(name: "Fixture", totalBytes: 10_000_000, availableBytes: 500_000,
+                                    volumeRootPath: cancellationRoot.standardizedFileURL.path)
+        volumeStore.scan(url: cancellationRoot)
+        volumeStore.cancelScan()
+        try await waitUntilFinished(volumeStore)
+        try expect(volumeStore.result?.wasCancelled == true && volumeStore.unaccountedVolumeBytes == nil,
+                   "Cancellation must suppress a residual even when the chosen path is the volume root")
         store.scan(url: cancellationRoot)
         store.cancelScan()
         try await waitUntilFinished(store)
@@ -148,6 +189,7 @@ struct StorageStoreTests {
         missingStore.scan(url: fixture.appendingPathComponent("missing"))
         try await waitUntilFinished(missingStore)
         try expect(missingStore.result?.issues.isEmpty == false, "Missing fixture should produce an ordinary scan issue")
+        try expect(missingStore.unaccountedVolumeBytes == nil, "An unavailable root must have no volume estimate")
         try expect(missingStore.permissionIssues.isEmpty && !missingStore.showAccessGuide,
                    "Ordinary I/O errors must not be presented as permission denials")
 
@@ -159,10 +201,15 @@ struct StorageStoreTests {
             try Data([1]).write(to: denied.appendingPathComponent("unreadable.bin"))
             guard chmod(denied.path, 0) == 0 else { throw StoreTestFailure.assertion("Cannot prepare permission-denied fixture") }
             defer { chmod(denied.path, 0o700) }
-            let permissionStore = StorageStore(checkFullDiskAccess: { .notGranted })
+            let permissionStore = StorageStore(checkFullDiskAccess: { .notGranted }, readVolume: { _ in
+                VolumeInfo(name: "Denied fixture", totalBytes: 2_000_000, availableBytes: 500_000,
+                           volumeRootPath: denied.standardizedFileURL.path)
+            })
             permissionStore.scan(url: denied)
             try await waitUntilFinished(permissionStore)
             try expect(permissionStore.permissionIssues.count == 1, "OS access denial must remain typed in the store")
+            try expect(permissionStore.unaccountedVolumeBytes == 1_500_000 - permissionStore.scannedBytes,
+                       "A completed volume scan with access denials must still expose its unaccounted usage")
             try expect(permissionStore.showAccessGuide && !permissionStore.accessGuideForFullDiskScan,
                        "First permission denial should show a retry guide for the chosen scope")
             try expect(permissionStore.rootURL.path == denied.standardizedFileURL.path && !permissionStore.hasOpenedAccessSettings,

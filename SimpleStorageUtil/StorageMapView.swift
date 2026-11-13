@@ -8,7 +8,7 @@ struct StorageMapView: View {
     let onOpen: (StorageEntry) -> Void
 
     private var items: [StorageMapItem] {
-        let sorted = entries.filter { $0.allocatedSize > 0 }
+        let sorted = entries.filter { $0.allocatedSize > 0 && $0.sizeStatus != .unknown }
             .sorted { $0.allocatedSize > $1.allocatedSize }
         let shown = sorted.prefix(27).map { entry in
             StorageMapItem(id: entry.id, name: entry.name,
@@ -29,7 +29,8 @@ struct StorageMapView: View {
                                                         in: CGRect(origin: .zero, size: geometry.size))
             if mapItems.isEmpty {
                 ContentUnavailableView("表示できるデータがありません",
-                                       systemImage: "square.grid.2x2")
+                                       systemImage: "square.grid.2x2",
+                                       description: Text("サイズ不明の項目や0 Bの項目は、下の一覧で確認できます。"))
             } else {
                 ZStack(alignment: .topLeading) {
                     ForEach(rectangles) { rectangle in
@@ -46,7 +47,7 @@ struct StorageMapView: View {
             }
         }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("ストレージマップ。面積は各項目のディスク上のサイズを表します")
+        .accessibilityLabel("ストレージマップ。面積は各項目の確認できたディスク上のサイズを表します。サイズ不明の項目は一覧で確認できます")
     }
 }
 
@@ -58,7 +59,8 @@ private struct StorageMapItem: Identifiable {
     let groupedCount: Int
 
     var formattedBytes: String {
-        ByteCountFormatter.string(fromByteCount: Int64(min(bytes, Double(Int64.max - 1024))), countStyle: .file)
+        if let entry { return entry.allocatedSizeText }
+        return ByteCountFormatter.string(fromByteCount: Int64(min(bytes, Double(Int64.max - 1024))), countStyle: .file)
     }
 
     var color: Color {
@@ -210,8 +212,13 @@ private struct StorageMapTile: View {
                         }
                     }
                     if size.height > 53 {
-                        Text(item.formattedBytes)
+                        Text(item.entry.map { spaceString($0.allocatedSize) } ?? item.formattedBytes)
                             .font(.system(size: size.width > 150 ? 12 : 10, weight: .medium, design: .rounded))
+                            .lineLimit(1)
+                    }
+                    if size.height > 76, item.entry?.sizeStatus == .partial {
+                        Text("未集計あり")
+                            .font(.caption2)
                             .lineLimit(1)
                     }
                     if size.height > 110 && size.width > 110 {

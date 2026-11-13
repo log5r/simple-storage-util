@@ -56,6 +56,15 @@ xcrun swiftc -swift-version 5 \
   -module-cache-path "$STORAGE_TEST_BUILD/module-cache" \
   "$STORAGE_PROJECT_ROOT/Shared/LocalFileAccess.swift" \
   "$STORAGE_PROJECT_ROOT/SimpleStorageUtil/StorageScanner.swift" \
+  "$STORAGE_PROJECT_ROOT/SimpleStorageUtil/Theme.swift" \
+  "$STORAGE_PROJECT_ROOT/Tests/StorageSizePresentationTests.swift" \
+  -o "$STORAGE_TEST_BUILD/size-presentation-tests"
+"$STORAGE_TEST_BUILD/size-presentation-tests"
+
+xcrun swiftc -swift-version 5 \
+  -module-cache-path "$STORAGE_TEST_BUILD/module-cache" \
+  "$STORAGE_PROJECT_ROOT/Shared/LocalFileAccess.swift" \
+  "$STORAGE_PROJECT_ROOT/SimpleStorageUtil/StorageScanner.swift" \
   "$STORAGE_PROJECT_ROOT/SimpleStorageUtil/StorageReport.swift" \
   "$STORAGE_PROJECT_ROOT/Tests/StorageReportTests.swift" \
   -o "$STORAGE_TEST_BUILD/report-tests"

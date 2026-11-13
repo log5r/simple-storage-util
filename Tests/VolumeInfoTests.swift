@@ -39,6 +39,36 @@ struct VolumeInfoTests {
                    "Large capacities must not overflow")
         print("PASS bounded capacity and finite gauge values")
 
+        for root in ["/", "/System/Volumes/Data", "/Volumes/External"] {
+            let volume = VolumeInfo(name: "Scan", totalBytes: 1_000, availableBytes: 250,
+                                    volumeRootPath: root)
+            try expect(volume.unaccountedBytes(scannedPath: root, scannedBytes: 500) == 250,
+                       "A full-volume scan must expose the positive difference in capacity accounting")
+            try expect(volume.unaccountedBytes(scannedPath: root, scannedBytes: 0) == 750,
+                       "Unreadable contents may leave the entire OS usage unaccounted for")
+            for invalidSize in [Int64.min, -1, 750, 751, Int64.max] {
+                try expect(volume.unaccountedBytes(scannedPath: root, scannedBytes: invalidSize) == nil,
+                           "Invalid, zero and negative residuals must not claim zero unmeasured storage")
+            }
+            try expect(volume.unaccountedBytes(scannedPath: root + "/Users", scannedBytes: 500) == nil,
+                       "A subfolder must not inherit a volume-wide estimate")
+            try expect(volume.unaccountedBytes(scannedPath: root + "-other", scannedBytes: 500) == nil,
+                       "A different volume or similarly named root must not match")
+        }
+        try expect(partial.unaccountedBytes(scannedPath: "/", scannedBytes: 100) == nil,
+                   "A missing OS volume root must not be inferred from a selected path")
+        for (total, available) in [(Int64(0), Int64(0)), (100, -1), (100, 101)] {
+            let invalid = VolumeInfo(name: "Invalid", totalBytes: total, availableBytes: available,
+                                     volumeRootPath: "/")
+            try expect(invalid.unaccountedBytes(scannedPath: "/", scannedBytes: 0) == nil,
+                       "Clamping display values must not turn invalid capacity into an estimate")
+        }
+        let largeResidual = VolumeInfo(name: "Large", totalBytes: Int64.max, availableBytes: 0,
+                                       volumeRootPath: "/")
+        try expect(largeResidual.unaccountedBytes(scannedPath: "/", scannedBytes: 1) == Int64.max - 1,
+                   "Residuals must remain safe at the largest representable capacity")
+        print("PASS full-volume residuals, scope checks, unavailable roots, and invalid accounting")
+
         var requestedPaths: [String] = []
         let startup = VolumeInfo.readStartupDisk { url in
             requestedPaths.append(url.path)
@@ -75,6 +105,10 @@ struct VolumeInfoTests {
                    "Used and available capacity must account for the total")
         try expect((0...1).contains(actual.availableFraction), "A real volume must produce a valid gauge value")
         try expect(!actual.name.isEmpty, "A real volume must have a display name")
+        try expect(actual.volumeRootPath?.hasPrefix("/") == true,
+                   "A local volume must capture its root from OS metadata")
+        try expect(actual.unaccountedBytes(scannedPath: fixture.path, scannedBytes: 0) == nil,
+                   "An actual temporary folder must not be mistaken for the volume root")
         try expect(VolumeInfo.read(at: fixture.appendingPathComponent("missing")) == nil,
                    "Missing paths must report unavailable capacity")
         try expect(VolumeInfo.read(at: URL(string: "https://example.invalid/disk")!) == nil,

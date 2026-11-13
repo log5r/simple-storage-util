@@ -117,12 +117,18 @@ struct CloudScanTests {
                    "A dataless folder must remain an explicitly incomplete leaf")
         try expect(skipped.allocatedSize == 7 * 512 && skipped.logicalSize == 0 && skipped.fileCount == 0,
                    "A skipped folder retains only its own local allocation without inventing subtree totals")
+        try expect(skipped.sizeStatus == .unknown,
+                   "A dataless folder's own allocation must not be presented as its total size")
         try expect(!result.root.isAccessible && result.issues.count == 1,
                    "A skipped folder must mark ancestor totals incomplete")
+        try expect(result.root.sizeStatus == .partial,
+                   "Local measurements alongside a skipped cloud folder must be presented as partial")
         try expect(result.issues.first?.kind == .cloudNotDownloaded,
                    "Skipping cloud data must not be presented as a permission denial")
         try expect(cloudFile.logicalSize == 10 * 1_024 * 1_024 * 1_024 && cloudFile.allocatedSize == 0,
                    "A cloud file must use metadata sizes without counting remote bytes as disk allocation")
+        try expect(cloudFile.sizeStatus == .complete,
+                   "Known zero local allocation of a cloud file must remain a measured size")
         try expect(cloudFile.snapshot?.isSystemManaged == true && cloudFile.fileCount == 1,
                    "Cloud placeholder identity and cleanup protection must be retained")
         try expect(downloaded.fileCount == 1 && downloaded.allocatedSize > 0 && downloaded.isAccessible,
@@ -240,6 +246,8 @@ struct CloudScanTests {
             let result = await StorageScanner.scan(url: fixture, fileAccess: access, operations: observation.operations) { _ in }
             try expect(!result.root.isAccessible && result.root.children.isEmpty && !result.issues.isEmpty,
                        "A scan must report inability to suppress downloads instead of scanning unprotected")
+            try expect(result.root.sizeStatus == .unknown,
+                       "A scan prevented before inspection must not display a measured zero")
             try expect(observation.access { $0.metadata.isEmpty && $0.opened.isEmpty && $0.directoryReads == 0 },
                        "Policy setup failure must prevent all filesystem operations")
             try expect(result.issues.allSatisfy { $0.kind != .permissionDenied },

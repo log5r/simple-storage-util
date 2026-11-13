@@ -275,18 +275,21 @@ final class StorageStore: ObservableObject {
     private var scanID = UUID()
     private var hasAutomaticallyPresentedAccessGuide = false
     private let checkFullDiskAccess: () -> FullDiskAccessStatus
+    private let readVolume: (URL) -> VolumeInfo?
     private let writeReport: @Sendable (ScanResult, URL) throws -> Void
 
     init(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
          recycle: (@MainActor (URL) async -> TrashRecycleResult)? = nil,
          restoreJournalURL: URL? = nil,
          checkFullDiskAccess: (() -> FullDiskAccessStatus)? = nil,
+         readVolume: @escaping (URL) -> VolumeInfo? = { VolumeInfo.read(at: $0) },
          writeReport: @escaping @Sendable (ScanResult, URL) throws -> Void = {
              try StorageReport.write(result: $0, to: $1)
          }) {
         self.homeDirectory = homeDirectory
         self.relocation = RelocationStore(homeDirectory: homeDirectory)
         self.recycle = recycle
+        self.readVolume = readVolume
         self.writeReport = writeReport
         self.checkFullDiskAccess = checkFullDiskAccess ?? { FullDiskAccessProbe.check(homeDirectory: homeDirectory) }
         self.restoreJournal = RestoreJournal(url: restoreJournalURL ?? homeDirectory
@@ -299,7 +302,7 @@ final class StorageStore: ObservableObject {
             restoreHistoryError = "復元履歴を読み込めませんでした。履歴を保護するため、ゴミ箱への移動は停止しています。\n\(error.localizedDescription)"
         }
         rootURL = homeDirectory
-        volume = VolumeInfo.read(at: rootURL)
+        volume = readVolume(rootURL)
         refreshFullDiskAccessStatus()
         relocation.onInvalidate = { [weak self] in
             guard let self, self.route == .relocation else { return }
@@ -386,6 +389,15 @@ final class StorageStore: ObservableObject {
             && !showIssues && !showAccessGuide && !showRestoreHistory
     }
     var scannedBytes: Int64 { result?.root.allocatedSize ?? progress.bytesScanned }
+    /// Only a finished traversal of an OS-confirmed volume root can be compared
+    /// with its capacity snapshot. A folder scan includes no evidence about the
+    /// rest of its volume, and a cancelled scan has intentionally stopped short.
+    var unaccountedVolumeBytes: Int64? {
+        guard !isScanning, let result, !result.wasCancelled, result.root.isDirectory,
+              result.root.path.utf8.elementsEqual(rootURL.path.utf8) else { return nil }
+        return volume?.unaccountedBytes(scannedPath: result.root.path,
+                                        scannedBytes: result.root.allocatedSize)
+    }
     var scannedFiles: Int { result?.root.fileCount ?? progress.filesScanned }
     var isPartial: Bool { result.map { $0.wasCancelled || !$0.issues.isEmpty } ?? false }
     var canGoBack: Bool { currentDirectory?.id != result?.root.id && currentDirectory != nil }
@@ -413,7 +425,7 @@ final class StorageStore: ObservableObject {
         let destination = Self.scanDestination(for: url ?? rootURL)
         let changedRoot = destination.path != rootURL.path
         rootURL = destination
-        volume = VolumeInfo.read(at: destination)
+        volume = readVolume(destination)
         selectedEntryID = nil
         clearCleanupSelection()
         // Holding the previous results through the new scan would double peak memory.
@@ -453,7 +465,7 @@ final class StorageStore: ObservableObject {
             if self.currentDirectoryChain.isEmpty {
                 self.currentDirectoryID = indexed.result.root.id
             }
-            self.volume = VolumeInfo.read(at: destination)
+            self.volume = self.readVolume(destination)
             self.isScanning = false
             self.isCancelling = false
             self.scanTask = nil

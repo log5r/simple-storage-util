@@ -44,6 +44,7 @@ struct StorageScannerTests {
         try expect(result.root.fileCount == 3, "Nested file count is wrong")
         try expect(result.root.children.contains { $0.name == ".hidden.bin" }, "Hidden files must be scanned")
         try expect(result.root.isAccessible && result.issues.isEmpty, "Readable fixture must be complete")
+        try expect(result.root.sizeStatus == .complete, "Readable totals must have a complete size")
         try expect(!result.wasCancelled, "Normal scan should finish")
         print("PASS allocated totals, hidden entries, recursive aggregation")
 
@@ -129,6 +130,7 @@ struct StorageScannerTests {
         try expect(absent.root.snapshot == nil && absent.root.accessedAt == nil && absent.root.createdAt == nil,
                    "Missing metadata must remain absent rather than inventing timestamps")
         try expect(absent.issues.first?.kind == .other, "Missing paths must not be classified as permission denials")
+        try expect(absent.root.sizeStatus == .unknown, "Missing metadata must not be displayed as a measured zero")
         let legacyIssue = ScanIssue(id: "legacy", path: fixture.path, message: "An ordinary issue")
         try expect(legacyIssue.kind == .other, "Existing issue initializers must default to the ordinary issue kind")
         let denied = fixture.appendingPathComponent("denied", isDirectory: true)
@@ -140,9 +142,11 @@ struct StorageScannerTests {
         if getuid() != 0 {
             try expect(!deniedResult.root.isAccessible && deniedResult.issues.count == 1, "Permission denial must be explicit")
             try expect(deniedResult.root.allocatedSize == 0, "Unreadable subtrees must not invent totals")
+            try expect(deniedResult.root.sizeStatus == .unknown, "An unreadable folder's size must be unknown")
             try expect(deniedResult.issues.first?.kind == .permissionDenied, "OS access denial must have a structured permission kind")
         }
         print("PASS missing path and access-denied reporting")
+        try await testIncompleteSizeStatus(in: fixture)
 
         let task = Task.detached { await StorageScanner.scan(url: fixture) { _ in } }
         task.cancel()
@@ -163,6 +167,7 @@ struct StorageScannerTests {
         try expect(partial.wasCancelled, "Cancellation during traversal must be preserved")
         try expect(partial.root.fileCount > 0 && partial.root.fileCount < 7, "Cancelled scan must return a partial measured tree")
         try expect(!partial.root.isAccessible, "An interrupted directory must not appear fully inspected")
+        try expect(partial.root.sizeStatus == .partial, "A cancelled scan with measured files must retain a partial size")
         print("PASS cancellation before and during traversal")
 
         let depthRoot = fixture.appendingPathComponent("deep", isDirectory: true)
@@ -183,5 +188,77 @@ struct StorageScannerTests {
             throw TestFailure.assertion("Could not read volume capacity for temporary fixture")
         }
         print("All scanner tests passed.")
+    }
+
+    private static func testIncompleteSizeStatus(in fixture: URL) async throws {
+        let fm = FileManager.default
+        let root = fixture.appendingPathComponent("size-status", isDirectory: true)
+        let parent = root.appendingPathComponent("parent", isDirectory: true)
+        let denied = parent.appendingPathComponent("unreadable", isDirectory: true)
+        try fm.createDirectory(at: denied, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        try Data([1]).write(to: denied.appendingPathComponent("secret"))
+
+        let live = StorageScanOperations()
+        for code in [EACCES, EPERM] {
+            for metadataFailure in [false, true] {
+                let operations = StorageScanOperations(readMetadata: { descriptor, name, metadata in
+                    if metadataFailure && name == "unreadable" {
+                        errno = code
+                        return -1
+                    }
+                    let status = live.readMetadata(descriptor, name, &metadata)
+                    if status == 0 && metadata.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) {
+                        // Directory metadata alone must never imply a known subtree size.
+                        metadata.st_blocks = 8
+                    }
+                    return status
+                }, openDirectory: { descriptor, name in
+                    if !metadataFailure && name == "unreadable" {
+                        errno = code
+                        return -1
+                    }
+                    return live.openDirectory(descriptor, name)
+                })
+                let unknown = await StorageScanner.scan(url: root, operations: operations) { _ in }
+                guard let unknownParent = unknown.root.children.first,
+                      let unreadable = unknownParent.children.first else {
+                    throw TestFailure.assertion("Unreadable descendants must remain in the tree")
+                }
+                try expect(unreadable.sizeStatus == .unknown, "Both metadata and directory access denial must have unknown size")
+                try expect(unknownParent.sizeStatus == .unknown && unknown.root.sizeStatus == .unknown,
+                           "Only unknown descendants must not make an ancestor size look measured")
+                try expect(unknown.root.allocatedSize == 8_192,
+                           "Size presentation must preserve captured directory allocations")
+                try expect(unknown.issues.first?.kind == .permissionDenied,
+                           "Synthetic EACCES and EPERM must remain permission denials")
+
+                let zero = parent.appendingPathComponent("empty.bin")
+                try Data().write(to: zero)
+                let partial = await StorageScanner.scan(url: root, operations: operations) { _ in }
+                guard let partialParent = partial.root.children.first else {
+                    throw TestFailure.assertion("Partly measured parent is absent")
+                }
+                try expect(partialParent.sizeStatus == .partial && partial.root.sizeStatus == .partial,
+                           "A measured zero-byte file must propagate a partial size to every ancestor")
+                try expect(partialParent.children.first { $0.name == "empty.bin" }?.sizeStatus == .complete,
+                           "Zero-byte files must keep their measured complete size")
+                try fm.removeItem(at: zero)
+            }
+        }
+
+        let empty = parent.appendingPathComponent("empty-folder", isDirectory: true)
+        try fm.createDirectory(at: empty, withIntermediateDirectories: true)
+        let emptyResult = await StorageScanner.scan(url: empty) { _ in }
+        try expect(emptyResult.root.sizeStatus == .complete && emptyResult.root.fileCount == 0,
+                   "A successfully read empty directory must have a complete size")
+        let failedEnumeration = StorageScanOperations(readDirectory: { _ in
+            errno = EACCES
+            return nil
+        })
+        let unenumerated = await StorageScanner.scan(url: empty, operations: failedEnumeration) { _ in }
+        try expect(unenumerated.root.sizeStatus == .unknown,
+                   "Opening a directory without reading its contents must leave its size unknown")
+        print("PASS unknown and partial sizes, permission errors, descendant propagation and measured zero sizes")
     }
 }

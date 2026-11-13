@@ -268,6 +268,12 @@ struct ContentView: View {
                     LabeledContent("使用中", value: spaceString(used))
                     LabeledContent("空き容量", value: spaceString(volume.availableBytes))
                     LabeledContent("総容量", value: spaceString(volume.totalBytes))
+                    if let unaccounted = store.unaccountedVolumeBytes {
+                        Divider()
+                        LabeledContent("未集計・システム等（概算）", value: "約 \(spaceString(unaccounted))")
+                        Text("ボリューム全体の使用量と解析済み容量の差です。アクセスできない領域のほか、スナップショット・管理領域・APFSの共有領域などの影響を含みます。個々のフォルダの容量や、削除で空く容量を表すものではありません。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 } else {
                     Text("ボリュームの容量を取得できません").foregroundStyle(.secondary)
                 }
@@ -351,12 +357,15 @@ struct ContentView: View {
                     }
                     .help("現在のフォルダと上位フォルダ")
                     Spacer()
-                    Text(spaceString(store.currentDirectory?.allocatedSize ?? 0)).monospacedDigit()
+                    if let directory = store.currentDirectory {
+                        Text(directory.allocatedSizeText).monospacedDigit()
+                            .help(directory.sizeHelp)
+                    }
                 }
                 StorageMapView(entries: store.currentDirectory?.children ?? [], selectedID: store.selectedEntryID,
                                onSelect: { store.selectedEntryID = $0.id }, onOpen: { store.navigate(to: $0) })
                     .frame(height: 225)
-                Text("面積はディスク上のサイズに比例します。ダブルクリックでフォルダを開きます。")
+                Text("面積は確認できたディスク上のサイズに比例します。サイズ不明の項目は下の一覧で確認できます。ダブルクリックでフォルダを開きます。")
                     .font(.caption).foregroundStyle(.secondary)
             } else if store.route == .systemData {
                 Text("macOSの分類とは一致しません。Libraryなどの候補を実際のパスで表示しています。アプリのデータはFinderで確認してください。")
@@ -392,10 +401,10 @@ struct ContentView: View {
                 Label(entry.name, systemImage: entrySymbol(entry))
                     .font(.headline).textSelection(.enabled)
                 LabeledContent("種類", value: entry.isSymbolicLink ? "シンボリックリンク" : entry.isDirectory ? "フォルダ" : "ファイル")
-                LabeledContent("ディスク上", value: spaceString(entry.allocatedSize))
-                LabeledContent("論理サイズ", value: entry.isDirectory && entry.isDataless ? "未集計" : spaceString(entry.logicalSize))
+                LabeledContent("ディスク上", value: entry.allocatedSizeText)
+                LabeledContent("論理サイズ", value: entry.logicalSizeText)
                 if entry.isDirectory {
-                    LabeledContent("ファイル数", value: entry.isDataless ? "未集計" : entry.fileCount.formatted())
+                    LabeledContent("ファイル数", value: entry.fileCountText)
                 }
                 LabeledContent("最終アクセス", value: entry.accessedAt.map { $0.formatted(.dateTime.year().month().day().hour().minute()) } ?? "不明")
                 LabeledContent("更新日時", value: entry.modifiedAt.map { $0.formatted(.dateTime.year().month().day().hour().minute()) } ?? "不明")
@@ -406,8 +415,9 @@ struct ContentView: View {
                         Text("ダウンロードを避けるため、このフォルダ内は集計していません。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
-                } else if !entry.isAccessible {
-                    LabeledContent("集計", value: "一部未集計")
+                }
+                if entry.sizeStatus != .complete {
+                    Text(entry.sizeHelp).font(.caption).foregroundStyle(.secondary)
                 }
             } header: {
                 Text("インスペクタ")
@@ -466,7 +476,7 @@ struct ContentView: View {
         HStack(spacing: 8) {
             Text(store.isScanning ? "ファイル情報を読み取り中" : store.result == nil ? "準備完了" : store.result?.wasCancelled == true ? "中断した結果" : store.isPartial ? "一部を解析" : "スキャン完了")
             if let result = store.result {
-                Text("\(result.root.fileCount.formatted()) ファイル · 解析済み \(spaceString(result.root.allocatedSize))")
+                Text("確認済み \(result.root.fileCount.formatted()) ファイル · \(result.root.allocatedSizeText)")
                     .lineLimit(1)
             }
             Spacer(minLength: 0)
@@ -523,8 +533,10 @@ struct ContentView: View {
                 }
                 Section("ボリュームの使用量と解析結果は別のもの") {
                     Text("上部の使用量はボリューム全体の値です。解析結果は選んだフォルダとアクセス可能な範囲の値です。APFSの共有ブロック、スナップショット、削除可能領域などにより、合計は設定アプリや実際に解放される容量と一致しないことがあります。")
+                    Text("「未集計・システム等（概算）」は、ボリューム全体のスキャン終了後に使用量との差が正の場合だけ表示します。フォルダのみの解析や中断したスキャンでは表示しません。差がない場合も、読み取り不能な領域がないことを保証するものではありません。")
                 }
                 Section("アクセスできない場所を明示") {
+                    Text("内容を確認できない項目は「サイズ不明」、一部を確認できた項目は確認済みの容量と「未集計あり」を表示します。未集計部分を0 Bとして扱ったり、全体の概算を個々のフォルダに割り当てたりしません。")
                     Text("一部のLibraryや他のアプリのデータには、macOSのフルディスクアクセスが必要です。許可後はアプリを再起動して再スキャンしてください。保護された領域の制限は解除しません。")
                 }
                 Section("内容を確かめてから整理") {
@@ -575,8 +587,8 @@ private struct EntryTable: View {
                             .accessibilityLabel("未ダウンロード")
                     } else if !entry.isAccessible {
                         Image(systemName: "info.circle").foregroundStyle(.secondary)
-                            .help("この項目には未集計の部分があります。")
-                            .accessibilityLabel("一部未集計")
+                            .help(entry.sizeHelp)
+                            .accessibilityLabel(entry.sizeStatus == .unknown ? "サイズ不明" : "未集計あり")
                     }
                     Spacer(minLength: 0)
                     if entry.isDirectory && !entry.isSymbolicLink {
@@ -588,8 +600,18 @@ private struct EntryTable: View {
                 .padding(.vertical, 4)
             }.width(min: 170, ideal: 280)
             TableColumn("ディスク上 ↓") { entry in
-                Text(spaceString(entry.allocatedSize)).monospacedDigit().frame(maxWidth: .infinity, alignment: .trailing)
-            }.width(min: 90, ideal: 110, max: 140)
+                VStack(alignment: .trailing, spacing: 3) {
+                    Text(entry.sizeStatus == .unknown ? "サイズ不明" : spaceString(entry.allocatedSize))
+                        .monospacedDigit()
+                    if entry.sizeStatus == .partial {
+                        Text("未集計あり").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .help(entry.sizeHelp)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(entry.allocatedSizeText)
+            }.width(min: 100, ideal: 120, max: 160)
             TableColumn("更新日") { entry in
                 Text(entry.modifiedAt.map { $0.formatted(.dateTime.year().month().day()) } ?? "—")
                     .foregroundStyle(.secondary)
