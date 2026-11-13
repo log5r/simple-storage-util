@@ -8,10 +8,11 @@ usage() {
 
 スクリプトと同じフォルダのXcodeプロジェクトをReleaseビルドし、
 ~/Applicationsへ配置します。アプリは起動しません。
+同じBundle IDのアプリが起動中なら、配置直前に強制終了します。
 
   --project PATH        .xcodeprojを指定
   --workspace PATH      .xcworkspaceを指定（--schemeも指定してください）
-  --scheme NAME         スキームを指定（候補が1つなら自動選択）
+  --scheme NAME         スキームを指定（アプリの候補が1つなら自動選択）
   --app-target NAME     配置するアプリのターゲット（複数ある場合）
   --configuration NAME ビルド構成（既定: Release）
   --destination DIR     配置先フォルダ（既定: ~/Applications）
@@ -101,6 +102,35 @@ if [[ -z "$source_app" ]]; then
     while value="$(plist "$scratch/list.plist" ":$container_type:schemes:$index")"; do
       schemes+=("$value"); index=$((index + 1))
     done
+    if [[ ${#schemes[@]} -gt 1 ]]; then
+      app_schemes=()
+      for candidate_scheme in "${schemes[@]}"; do
+        xcodebuild "${xcode_args[@]}" -scheme "$candidate_scheme" \
+          -configuration "$configuration" -destination 'generic/platform=macOS' \
+          -derivedDataPath "$build_root" -showBuildSettings -json > "$scratch/candidate.plist"
+        /usr/bin/plutil -convert xml1 "$scratch/candidate.plist"
+        candidate_has_app=false; candidate_is_other_target=false; index=0
+        while candidate_target="$(plist "$scratch/candidate.plist" ":$index:target")"; do
+          prefix=":$index:buildSettings"
+          candidate_product="$(plist "$scratch/candidate.plist" "$prefix:PRODUCT_TYPE" || true)"
+          if [[ "$candidate_product" == com.apple.product-type.application &&
+                "$(plist "$scratch/candidate.plist" "$prefix:PLATFORM_NAME" || true)" == macosx ]]; then
+            candidate_has_app=true
+          elif [[ "$candidate_target" == "$candidate_scheme" ]]; then
+            # An auto-generated extension scheme also includes its containing
+            # app's settings. The same-named target identifies that scheme.
+            candidate_is_other_target=true
+          fi
+          index=$((index + 1))
+        done
+        if [[ "$candidate_has_app" == true && "$candidate_is_other_target" == false ]]; then
+          app_schemes+=("$candidate_scheme")
+        fi
+      done
+      if [[ ${#app_schemes[@]} -gt 0 ]]; then
+        schemes=("${app_schemes[@]}")
+      fi
+    fi
     if [[ ${#schemes[@]} -ne 1 ]]; then
       printf 'スキーム候補: %s\n' "${schemes[*]:-（なし）}" >&2
       fail '--schemeでビルドするスキームを指定してください。'
@@ -171,15 +201,37 @@ check_destination() {
     existing_id="$(plist "$installed_app/Contents/Info.plist" :CFBundleIdentifier || true)"
     [[ "$existing_id" == "$bundle_id" ]] || fail "同名の別アプリが存在します: $installed_app"
   fi
-  # Query NSWorkspace without launching or terminating any application.
-  running="$(/usr/bin/osascript -l JavaScript - "$bundle_id" <<'JXA'
+}
+
+terminate_running_apps() {
+  local result
+  # Match the bundle ID rather than the executable name, including all instances.
+  if ! result="$(/usr/bin/osascript -l JavaScript - "$bundle_id" <<'JXA'
 ObjC.import('AppKit');
 function run(argv) {
-  return $.NSRunningApplication.runningApplicationsWithBundleIdentifier(argv[0]).count > 0 ? 'yes' : 'no';
+  var apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier(argv[0]);
+  if (Number(apps.count) === 0) return 'not-running';
+  for (var i = 0; i < apps.count; i++) {
+    var app = apps.objectAtIndex(i);
+    if (!app.terminated) app.forceTerminate;
+  }
+  // Termination is asynchronous; AppKit needs the run loop to refresh its state.
+  var deadline = $.NSDate.dateWithTimeIntervalSinceNow(5);
+  while ($.NSRunningApplication.runningApplicationsWithBundleIdentifier(argv[0]).count > 0) {
+    if (deadline.timeIntervalSinceNow <= 0) {
+      throw new Error('アプリの強制終了がタイムアウトしました: ' + argv[0]);
+    }
+    $.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(0.1));
+  }
+  return 'terminated';
 }
 JXA
-)"
-  [[ "$running" == no ]] || fail '同じBundle IDのアプリが起動中です。終了してから再実行してください。'
+)"; then
+    fail "アプリを強制終了できませんでした: $bundle_id"
+  fi
+  if [[ "$result" == terminated ]]; then
+    printf '起動中のアプリを強制終了しました: %s\n' "$bundle_id"
+  fi
 }
 check_destination
 stage="$(mktemp -d "$destination/.install-app.XXXXXX")"
@@ -187,6 +239,7 @@ mkdir -- "$stage/new"
 /usr/bin/ditto "$source_app" "$stage/new/$(basename -- "$source_app")"
 validate_app "$stage/new/$(basename -- "$source_app")"
 check_destination
+terminate_running_apps
 if [[ -e "$installed_app" ]]; then
   mv -- "$installed_app" "$stage/previous.app"
 fi

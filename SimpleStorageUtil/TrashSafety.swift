@@ -44,6 +44,16 @@ enum TrashSafety {
 
     static func pathRestriction(_ url: URL,
                                 homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) -> String? {
+        do {
+            return try LocalFileAccess.live.withoutMaterializing {
+                pathRestrictionFromLocalMetadata(url, homeDirectory: homeDirectory)
+            }
+        } catch {
+            return "ダウンロードせずに保存場所を確認できないため、Finderで確認してください。"
+        }
+    }
+
+    private static func pathRestrictionFromLocalMetadata(_ url: URL, homeDirectory: URL) -> String? {
         guard url.isFileURL else { return "ローカルファイルだけを整理できます。" }
         // Build a fresh URL so resourceValues cannot reuse metadata cached by a caller.
         let normalized = URL(fileURLWithPath: url.standardizedFileURL.path)
@@ -147,6 +157,17 @@ enum TrashSafety {
 
     static func restriction(_ entry: StorageEntry, scanRoot: URL?,
                             homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) -> String? {
+        do {
+            return try LocalFileAccess.live.withoutMaterializing {
+                restrictionFromLocalMetadata(entry, scanRoot: scanRoot, homeDirectory: homeDirectory)
+            }
+        } catch {
+            return "ダウンロードせずにファイルを確認できないため、Finderで確認してください。"
+        }
+    }
+
+    private static func restrictionFromLocalMetadata(_ entry: StorageEntry, scanRoot: URL?,
+                                                     homeDirectory: URL) -> String? {
         if let scanRoot, entry.url.standardizedFileURL.path == scanRoot.standardizedFileURL.path {
             return "分析対象の項目自体は移動できません。"
         }
@@ -166,6 +187,13 @@ enum TrashSafety {
 
     static func prepare(_ entries: [StorageEntry], scanRoot: URL?,
                         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) throws -> TrashPlan {
+        try LocalFileAccess.live.withoutMaterializing {
+            try prepareFromLocalMetadata(entries, scanRoot: scanRoot, homeDirectory: homeDirectory)
+        }
+    }
+
+    private static func prepareFromLocalMetadata(_ entries: [StorageEntry], scanRoot: URL?,
+                                                 homeDirectory: URL) throws -> TrashPlan {
         guard !entries.isEmpty else { throw TrashSafetyError.rejected("移動するファイルを選択してください。") }
         var seen = Set<String>()
         var items: [TrashPlanItem] = []
@@ -191,6 +219,17 @@ enum TrashSafety {
 
     static func validate(_ item: TrashPlanItem, scanRoot: URL?,
                          homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) -> String? {
+        do {
+            return try LocalFileAccess.live.withoutMaterializing {
+                validateFromLocalMetadata(item, scanRoot: scanRoot, homeDirectory: homeDirectory)
+            }
+        } catch {
+            return "ダウンロードせずにファイルを再確認できないため、移動を中止しました。"
+        }
+    }
+
+    private static func validateFromLocalMetadata(_ item: TrashPlanItem, scanRoot: URL?,
+                                                  homeDirectory: URL) -> String? {
         if let reason = restriction(item.entry, scanRoot: scanRoot, homeDirectory: homeDirectory) { return reason }
         guard let parents = try? parentIdentities(of: item.entry.url), parents == item.parents,
               (try? canonicalParentURL(of: item.entry.url)) == item.originalCanonicalURL else {

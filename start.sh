@@ -29,7 +29,11 @@ xcodebuild \
   -configuration Debug \
   -destination 'platform=macOS' \
   -derivedDataPath "$STORAGE_DERIVED_DATA" \
-  CODE_SIGNING_ALLOWED=NO \
+  CODE_SIGN_STYLE=Manual \
+  CODE_SIGN_IDENTITY=- \
+  DEVELOPMENT_TEAM= \
+  PROVISIONING_PROFILE_SPECIFIER= \
+  CODE_SIGNING_ALLOWED=YES \
   "${STORAGE_BUILD_ACTIONS[@]}"
 
 open "$STORAGE_APP"

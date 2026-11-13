@@ -4,7 +4,7 @@ import Foundation
 
 /// All routes use the same point-in-time file inventory.
 enum StorageRoute: String, CaseIterable, Identifiable {
-    case overview, largeFiles, cleanup, systemData
+    case overview, largeFiles, cleanup, relocation, systemData
 
     var id: String { rawValue }
     var title: String {
@@ -12,6 +12,7 @@ enum StorageRoute: String, CaseIterable, Identifiable {
         case .overview: return "ストレージを探索"
         case .largeFiles: return "大きなファイル"
         case .cleanup: return "整理候補"
+        case .relocation: return "外付けへの移動候補"
         case .systemData: return "システムデータの内訳"
         }
     }
@@ -20,6 +21,7 @@ enum StorageRoute: String, CaseIterable, Identifiable {
         case .overview: return "square.grid.2x2"
         case .largeFiles: return "doc.text.magnifyingglass"
         case .cleanup: return "checklist"
+        case .relocation: return "externaldrive.badge.plus"
         case .systemData: return "shippingbox"
         }
     }
@@ -53,6 +55,13 @@ private struct CleanupIndex: Sendable {
     let categories: [CleanupCategories]
 
     static func build(files: [StorageEntry], settings: CleanupSettings, now: Date, home: URL) -> CleanupIndex {
+        (try? LocalFileAccess.live.withoutMaterializing {
+            buildFromLocalMetadata(files: files, settings: settings, now: now, home: home)
+        }) ?? CleanupIndex(entries: [], categories: [])
+    }
+
+    private static func buildFromLocalMetadata(files: [StorageEntry], settings: CleanupSettings,
+                                               now: Date, home: URL) -> CleanupIndex {
         var entries: [StorageEntry] = []
         var categories: [CleanupCategories] = []
         for entry in files {
@@ -103,7 +112,7 @@ private struct IndexedScan: Sendable {
         var pending = [result.root]
         while let entry = pending.popLast() {
             if entry.isDirectory {
-                if isSystemDataLocation(entry.url) { candidates.append(entry) }
+                if isSystemDataLocation(entry.path) { candidates.append(entry) }
                 pending.append(contentsOf: entry.children.reversed())
             } else if !entry.isSymbolicLink {
                 files.append(entry)
@@ -135,8 +144,10 @@ private struct IndexedScan: Sendable {
         return lhs.id < rhs.id
     }
 
-    private static func isSystemDataLocation(_ url: URL) -> Bool {
-        var path = url.standardizedFileURL.path
+    private static func isSystemDataLocation(_ scannedPath: String) -> Bool {
+        // The scanner already normalized these paths. Re-standardizing them
+        // here could access cloud directories after its protection has ended.
+        var path = scannedPath
         if path.hasPrefix("/System/Volumes/Data/") {
             path.removeFirst("/System/Volumes/Data".count)
         }
@@ -161,6 +172,8 @@ private struct IndexedScan: Sendable {
 
 @MainActor
 final class StorageStore: ObservableObject {
+    let relocation: RelocationStore
+    private var relocationObservation: AnyCancellable?
     /// SwiftUI Table builds state for every row up front and takes minutes at
     /// millions of rows. Lists are sorted by size, so this keeps the largest items.
     nonisolated static let displayedRowLimit = 2_000
@@ -187,6 +200,7 @@ final class StorageStore: ObservableObject {
             if oldValue != searchText {
                 clearCleanupSelection()
                 refreshVisibleCleanupEntries()
+                relocation.searchText = searchText
             }
         }
     }
@@ -264,6 +278,7 @@ final class StorageStore: ObservableObject {
          restoreJournalURL: URL? = nil,
          checkFullDiskAccess: (() -> FullDiskAccessStatus)? = nil) {
         self.homeDirectory = homeDirectory
+        self.relocation = RelocationStore(homeDirectory: homeDirectory)
         self.recycle = recycle
         self.checkFullDiskAccess = checkFullDiskAccess ?? { FullDiskAccessProbe.check(homeDirectory: homeDirectory) }
         self.restoreJournal = RestoreJournal(url: restoreJournalURL ?? homeDirectory
@@ -278,6 +293,13 @@ final class StorageStore: ObservableObject {
         rootURL = homeDirectory
         volume = VolumeInfo.read(at: rootURL)
         refreshFullDiskAccessStatus()
+        relocation.onInvalidate = { [weak self] in
+            guard let self, self.route == .relocation else { return }
+            self.selectedEntryID = nil
+        }
+        relocationObservation = relocation.objectWillChange.sink { [weak self] in
+            self?.objectWillChange.send()
+        }
     }
 
     deinit {
@@ -339,6 +361,7 @@ final class StorageStore: ObservableObject {
         case .overview: entries = currentDirectory?.children ?? []
         case .largeFiles: entries = largestFiles
         case .cleanup: return visibleCleanupEntries
+        case .relocation: return relocation.visibleCandidates.map(\.entry)
         case .systemData: entries = systemDataEntries
         }
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -411,6 +434,8 @@ final class StorageStore: ObservableObject {
             self.allFiles = indexed.allFiles
             self.result = indexed.result
             self.rebuildCleanupCandidates()
+            self.relocation.updateInventory(files: indexed.allFiles, root: destination,
+                                            completedAt: indexed.result.finishedAt)
             if self.currentDirectoryChain.isEmpty {
                 self.currentDirectoryID = indexed.result.root.id
             }
@@ -429,13 +454,15 @@ final class StorageStore: ObservableObject {
 
     /// On modern macOS the writable Data volume holds user files, apps and caches.
     /// Scanning the sealed system root would omit that separately mounted volume.
-    nonisolated static func scanDestination(for url: URL) -> URL {
-        let normalized = url.standardizedFileURL
-        let dataVolume = URL(fileURLWithPath: "/System/Volumes/Data", isDirectory: true)
-        if normalized.path == "/", FileManager.default.fileExists(atPath: dataVolume.path) {
-            return dataVolume
-        }
-        return normalized
+    nonisolated static func scanDestination(for url: URL, access: LocalFileAccess = .live) -> URL {
+        (try? access.withoutMaterializing {
+            let normalized = url.standardizedFileURL
+            let dataVolume = URL(fileURLWithPath: "/System/Volumes/Data", isDirectory: true)
+            if normalized.path == "/", FileManager.default.fileExists(atPath: dataVolume.path) {
+                return dataVolume
+            }
+            return normalized
+        }) ?? url
     }
 
     func cancelScan() {
@@ -460,7 +487,9 @@ final class StorageStore: ObservableObject {
         panel.showsHiddenFiles = true
         let proposedDirectory = proposedURL ?? rootURL
         var isDirectory: ObjCBool = false
-        FileManager.default.fileExists(atPath: proposedDirectory.path, isDirectory: &isDirectory)
+        _ = try? LocalFileAccess.live.withoutMaterializing {
+            FileManager.default.fileExists(atPath: proposedDirectory.path, isDirectory: &isDirectory)
+        }
         panel.directoryURL = isDirectory.boolValue ? proposedDirectory : proposedDirectory.deletingLastPathComponent()
         if panel.runModal() == .OK, let url = panel.url {
             showAccessGuide = false
@@ -580,8 +609,10 @@ final class StorageStore: ObservableObject {
     /// Built on demand: only displayed rows need the text, and the policy is deterministic.
     func cleanupAssessment(for entry: StorageEntry) -> CleanupAssessment? {
         guard let result else { return nil }
-        return CleanupPolicy.assess(entry, settings: cleanupSettings, now: result.finishedAt,
-                                    homeDirectory: homeDirectory)
+        return try? LocalFileAccess.live.withoutMaterializing {
+            CleanupPolicy.assess(entry, settings: cleanupSettings, now: result.finishedAt,
+                                 homeDirectory: homeDirectory)
+        }
     }
 
     private func rebuildCleanupCandidates() {
@@ -854,6 +885,7 @@ final class StorageStore: ObservableObject {
     /// Freeing millions of entries takes seconds, so the main actor must not hold
     /// the last reference.
     private func clearInventory() {
+        relocation.clearInventory()
         Self.releaseInBackground((result, allFiles, largestFiles, systemDataEntries,
                                   cleanupEntries, visibleCleanupEntries))
         result = nil

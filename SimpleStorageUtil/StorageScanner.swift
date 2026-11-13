@@ -62,6 +62,7 @@ final class StorageEntry: Identifiable, Sendable {
     var accessedAt: Date? { Self.date(accessedSeconds) }
     var modifiedAt: Date? { Self.date(modifiedSeconds) }
     var createdAt: Date? { Self.date(createdSeconds) }
+    var isDataless: Bool { snapshot.map { $0.flags & UInt32(SF_DATALESS) != 0 } ?? false }
 
     init(name: String, parent: StoragePath, isDirectory: Bool, isSymbolicLink: Bool,
          allocatedSize: Int64, logicalSize: Int64, modifiedAt: Date?, children: [StorageEntry],
@@ -154,6 +155,8 @@ private struct FileTimestamp: Equatable, Codable, Sendable {
 enum ScanIssueKind: String, Sendable {
     /// An OS access denial; this does not distinguish privacy controls from filesystem permissions.
     case permissionDenied
+    /// Intentionally omitted to preserve the user's local download state.
+    case cloudNotDownloaded
     case other
 }
 
@@ -171,22 +174,6 @@ struct ScanIssue: Identifiable, Sendable {
     }
 }
 
-struct VolumeInfo: Sendable {
-    let name: String
-    let totalBytes: Int64
-    let availableBytes: Int64
-
-    static func read(at url: URL) -> VolumeInfo? {
-        guard let values = try? url.resourceValues(forKeys: [
-            .volumeNameKey, .volumeTotalCapacityKey, .volumeAvailableCapacityKey
-        ]), let total = values.volumeTotalCapacity, let available = values.volumeAvailableCapacity else {
-            return nil
-        }
-        return VolumeInfo(name: values.volumeName ?? url.lastPathComponent,
-                          totalBytes: Int64(total), availableBytes: Int64(available))
-    }
-}
-
 struct ScanProgress: Sendable {
     let filesScanned: Int
     let bytesScanned: Int64
@@ -201,18 +188,59 @@ struct ScanResult: Sendable {
     let wasCancelled: Bool
 }
 
-/// Call from a detached Task. No file contents are opened, and symbolic links are
-/// never followed. Cancellation returns the already-measured part of the tree.
+/// Only metadata and locally available directories are read. These operations
+/// can be substituted to test provider flags and eviction races without real
+/// cloud accounts or permission to create SF_DATALESS objects.
+struct StorageScanOperations: Sendable {
+    var readMetadata: @Sendable (Int32, String, inout stat) -> Int32 = { descriptor, name, metadata in
+        name.withCString { fstatat(descriptor, $0, &metadata, AT_SYMLINK_NOFOLLOW) }
+    }
+    var openDirectory: @Sendable (Int32, String) -> Int32 = { descriptor, name in
+        name.withCString { openat(descriptor, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) }
+    }
+    var readDirectory: @Sendable (UnsafeMutablePointer<DIR>) -> UnsafeMutablePointer<dirent>? = {
+        readdir($0)
+    }
+}
+
+/// Call from a detached Task. No file contents are opened, symbolic links are
+/// never followed, and cloud placeholders are never materialized by traversal.
+/// Cancellation returns the already-measured part of the tree.
 enum StorageScanner {
-    static func scan(url: URL, progress: @escaping @Sendable (ScanProgress) -> Void) async -> ScanResult {
+    static func scan(url: URL, fileAccess: LocalFileAccess = .live,
+                     operations: StorageScanOperations = StorageScanOperations(),
+                     progress: @escaping @Sendable (ScanProgress) -> Void) async -> ScanResult {
+        scanOnCurrentThread(url: url, fileAccess: fileAccess, operations: operations, progress: progress)
+    }
+
+    private static func scanOnCurrentThread(url: URL, fileAccess: LocalFileAccess,
+                                            operations: StorageScanOperations,
+                                            progress: @escaping @Sendable (ScanProgress) -> Void) -> ScanResult {
         let started = Date()
-        let rootURL = url.standardizedFileURL
-        let scanner = Traversal(rootURL: rootURL, progress: progress)
-        scanner.emitProgress(path: rootURL.path, force: true)
-        let root = scanner.visitRoot()
-        scanner.emitProgress(path: rootURL.path, force: true)
-        return ScanResult(root: root, issues: scanner.finalIssues(), startedAt: started,
-                          finishedAt: Date(), wasCancelled: Task.isCancelled)
+        do {
+            return try fileAccess.withoutMaterializing {
+                // Protection includes root lookup: an intermediate folder may
+                // be dataless even when the user selects a path beneath it.
+                let rootURL = url.standardizedFileURL
+                let scanner = Traversal(rootURL: rootURL, operations: operations, progress: progress)
+                scanner.emitProgress(path: rootURL.path, force: true)
+                let root = scanner.visitRoot()
+                scanner.emitProgress(path: rootURL.path, force: true)
+                return ScanResult(root: root, issues: scanner.finalIssues(), startedAt: started,
+                                  finishedAt: Date(), wasCancelled: Task.isCancelled)
+            }
+        } catch {
+            // Do not attempt filesystem inspection with the default policy.
+            let isRoot = url.path == "/"
+            let root = StorageEntry(name: isRoot ? "/" : url.lastPathComponent,
+                                    parent: StoragePath(name: isRoot ? "" : url.deletingLastPathComponent().path, parent: nil),
+                                    isDirectory: false, isSymbolicLink: false, allocatedSize: 0, logicalSize: 0,
+                                    modifiedAt: nil, children: [], fileCount: 0, isAccessible: false)
+            let issue = ScanIssue(id: "download-protection", path: url.path,
+                                  message: "クラウド項目のダウンロードを抑止できないため、スキャンを中止しました。")
+            return ScanResult(root: root, issues: [issue], startedAt: started,
+                              finishedAt: Date(), wasCancelled: Task.isCancelled)
+        }
     }
 }
 
@@ -224,6 +252,7 @@ private struct FileIdentity: Hashable {
 /// All mutable state stays on the scan's worker task; none is shared with the UI.
 private final class Traversal {
     private let rootURL: URL
+    private let operations: StorageScanOperations
     private let progress: @Sendable (ScanProgress) -> Void
     private var rootDevice: dev_t?
     private var hardLinks = Set<FileIdentity>()
@@ -237,8 +266,9 @@ private final class Traversal {
     private let maximumDepth = 128
     private let maximumIssues = 2_000
 
-    init(rootURL: URL, progress: @escaping @Sendable (ScanProgress) -> Void) {
+    init(rootURL: URL, operations: StorageScanOperations, progress: @escaping @Sendable (ScanProgress) -> Void) {
         self.rootURL = rootURL
+        self.operations = operations
         self.progress = progress
     }
 
@@ -246,7 +276,7 @@ private final class Traversal {
         var result = issues
         if omittedIssueCount > 0 {
             result.append(ScanIssue(id: "omitted-issues", path: rootURL.path,
-                                    message: "ほか \(omittedIssueCount) 件の読み取りエラーがあります。"))
+                                    message: "ほか \(omittedIssueCount) 件のスキップ・読み取りエラーがあります。"))
         }
         return result
     }
@@ -267,6 +297,10 @@ private final class Traversal {
     }
 
     private func recordPOSIXIssue(path: String, code: Int32) {
+        if code == EDEADLK {
+            recordCloudIssue(path: path)
+            return
+        }
         let message: String
         switch code {
         case EACCES, EPERM:
@@ -280,6 +314,12 @@ private final class Traversal {
         }
         recordIssue(path: path, message: message,
                     kind: code == EACCES || code == EPERM ? .permissionDenied : .other)
+    }
+
+    private func recordCloudIssue(path: String) {
+        recordIssue(path: path,
+                    message: "未ダウンロードのクラウド項目は取得せずに省略しました。この配下の未取得データは集計に含まれません。",
+                    kind: .cloudNotDownloaded)
     }
 
     private func entry(name: String, parent: StoragePath, metadata: stat? = nil, children: [StorageEntry] = [],
@@ -360,7 +400,7 @@ private final class Traversal {
                 frame.accessible = false
             } else if let directory = frame.directory {
                 errno = 0
-                if let pointer = readdir(directory) {
+                if let pointer = operations.readDirectory(directory) {
                     let name = withUnsafePointer(to: &pointer.pointee.d_name) {
                         $0.withMemoryRebound(to: CChar.self, capacity: Int(pointer.pointee.d_namlen) + 1) {
                             String(cString: $0)
@@ -404,7 +444,7 @@ private final class Traversal {
         var metadata = stat()
         // Relative fstatat/openat prevent a renamed or replaced ancestor from making
         // traversal follow a symlink into an unintended directory.
-        guard entryName.withCString({ fstatat(parentDescriptor, $0, &metadata, AT_SYMLINK_NOFOLLOW) }) == 0 else {
+        guard operations.readMetadata(parentDescriptor, entryName, &metadata) == 0 else {
             let errorCode = errno
             recordPOSIXIssue(path: path(), code: errorCode)
             return .entry(entry(name: name, parent: parent))
@@ -432,6 +472,17 @@ private final class Traversal {
                                 logical: max(0, Int64(metadata.st_size)), count: 1, accessible: true))
         }
 
+        // Opening/enumerating a dataless directory can fetch its contents. Keep
+        // its own measured allocation, but never invent totals for its subtree.
+        // The thread policy also covers eviction after this check and lookup of
+        // an ancestor that was already dataless when the root was selected.
+        guard metadata.st_flags & UInt32(SF_DATALESS) == 0 else {
+            bytesScanned += ownAllocated
+            emitProgress(path: path())
+            recordCloudIssue(path: path())
+            return .entry(entry(name: name, parent: parent, metadata: metadata, allocated: ownAllocated))
+        }
+
         guard visitedDirectories.insert(identity).inserted else {
             recordIssue(path: path(), message: "同じディレクトリをすでに集計したため、重複する経路を省略しました。")
             return .entry(entry(name: name, parent: parent, metadata: metadata))
@@ -441,9 +492,7 @@ private final class Traversal {
             return .entry(entry(name: name, parent: parent, metadata: metadata))
         }
 
-        let descriptor = entryName.withCString {
-            openat(parentDescriptor, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        }
+        let descriptor = operations.openDirectory(parentDescriptor, entryName)
         guard descriptor >= 0 else {
             let errorCode = errno
             recordPOSIXIssue(path: path(), code: errorCode)

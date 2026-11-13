@@ -28,17 +28,47 @@
 
 UIはSwiftUI標準の`NavigationSplitView`、サイドバー`List`、`Table`、`inspector`、`Form`、`GroupBox`、`Gauge`、`searchable`を使用します。サイドバーとインスペクタは標準操作で開閉・幅変更できます。最新SDKでビルドしたmacOS 26以降では標準のナビゲーションやツールバーがLiquid Glassに対応し、スキャン開始ボタンには標準の`glassProminent`を使用します。macOS 14・15では標準の`borderedProminent`に切り替わります。独自描画は面積比を表す容量マップに限定し、データ表示部分にガラス効果を重ねません。方針は[AppleのLiquid Glass移行ガイド](https://developer.apple.com/documentation/technologyoverviews/adopting-liquid-glass)に沿っています。
 
+## 外付けへの移動候補
+
+SSDやHDDを接続し、サイドバーの「外付けへの移動候補」を開くと、マウント済みの外付けストレージを自動検出します。ホームフォルダなどを解析した後、接続先を選んで候補の理由・容量・注意点を確認し、ファイルまたは接続先をFinderで表示できます。この画面からファイルの移動や削除は行いません。
+
+- 初期条件は100 MiB以上・利用記録が180日以上前です。HDDと種類不明の媒体には、アクセス・更新・作成日時がすべて古い写真・動画・音声、アーカイブ・配布物、PDF・電子書籍を保管候補として表示します。SSDには最近のメディアファイルも読み出し用途の検討候補として表示します。日時や拡張子だけで用途・使用状況を断定しません。
+- 対象はホーム配下のDesktop、Documents、Downloads、Movies、Music、Picturesにある通常ファイルです。Library、パッケージ内部、検出できたプロジェクト内部・クラウド管理項目、リンク、データベースなどを除外し、候補の現在のメタデータも確認します。
+- 移動先は外付け・ローカル・書き込み可能と確認できたボリュームです。検出できた仮想ディスクやAPFSバックアップボリュームを除外します。ファイル本体の論理サイズと1 GiBの余裕を空き容量と比較し、同一ボリュームと判明した同一物理ディスクへの移動を除外します。候補全体をまとめて保存できる容量の保証ではありません。
+- Disk Arbitrationで接続・取り外しを監視し、IOKitの媒体情報と、時間制限付きの`diskutil apfs list -plist`で得た物理ディスク情報を使用します。USB接続機器が媒体種別を返さない場合は、取得できた回転数や、メーカーの製品情報を確認した限定的な型番照合で補います。ELECOMの`ELD-STV`は[メーカー仕様](https://www.elecom.co.jp/products/ELD-STV060UBK.html)に基づき「HDD（型番から推定）」と表示し、OSから種別を取得できた場合はそちらを優先します。メーカー名やユーザーが付けたボリューム名だけでは判定せず、根拠がなければ不明のまま扱います。接続方式は確認できた範囲を表示し、Thunderbolt世代や実効速度を推測しません。速度測定は行いません。
+- 接続先・条件・解析結果を変えると候補を再評価します。名前・パスの検索は候補全体を対象にし、画面にはサイズ順で最大2,000件を表示します。ファイル内容は読み取らず、既存のスキャン結果を再利用します。
+
+画面は標準のPicker・Table・インスペクタを使い、短い行と詳細表示を組み合わせています。[Apple HIGのLists and tables](https://developer.apple.com/design/human-interface-guidelines/lists-and-tables)に沿った構成です。
+
+## ストレージの空き容量ウィジェット
+
+macOSのデスクトップ・通知センターに、起動ディスクの空き容量を表示するWidget Extensionを追加しました。
+
+1. `./install.sh` で更新し、配置されたStorageScopeを一度起動します。
+2. デスクトップを右クリックして「ウィジェットを編集」を開き、StorageScopeの「ストレージの空き容量」を追加します。
+3. 追加したウィジェットを右クリックすると、macOS標準メニューで「小」「中」「大」に変更できます。
+
+小サイズは空き容量と空き割合、中サイズは使用済み・総容量と更新時刻、大サイズはボリューム名も表示します。ウィジェットをクリックするとStorageScopeが開きます。サイズはmacOSが提供する3段階で、任意の幅・高さを指定するものではありません。
+
+アプリを終了しても、ウィジェット自身が起動ディスクの容量情報を取得します。フォルダのスキャン、フルディスクアクセス、App Groupsの設定は不要です。15分後の再取得を要求しますが、実際の更新時刻はWidgetKitが調整するため、リアルタイム表示ではありません。取得できない場合はエラー表示に切り替え、次回更新時に再試行します。サンプル値はギャラリーのプレビューだけに使用します。
+
+表示対象は起動ディスクのデータボリュームです。アプリで選択したフォルダや外付けドライブには連動しません。空き容量はファイルシステムが返す値で、削除可能領域の見積もりは加えないため、Finderやシステム設定の「利用可能」と異なる場合があります。
+
+[Apple HIGのWidgets](https://developer.apple.com/design/human-interface-guidelines/widgets)に沿い、標準の`Gauge`・`LabeledContent`、システムフォント、SF Symbols、WidgetKitの標準余白を使用しています。ゲージは標準の`accessoryLinear`で、丸印の位置が空き割合（左端0%、右端100%）を表し、割合を数値でも併記します。macOSの`linearCapacity`は内部のAppKitビューがウィジェットで描画できず禁止マークになるため使用しません（[WidgetKitの対応ビュー](https://developer.apple.com/documentation/widgetkit/swiftui-views)）。背景は`containerBackground(for: .widget)`に任せ、ライト・ダーク表示やデスクトップの色調調整に対応します。更新方針は[WidgetKitの更新ガイド](https://developer.apple.com/documentation/widgetkit/keeping-a-widget-up-to-date)を参照しています。
+
+Xcodeでは`StorageWidgetExtension/StorageWidget.swift`の小・中・大のPreviewから確認できます。Extensionは`SimpleStorageUtil`のビルド時にアプリ内へ組み込まれ、`start.sh`と`install.sh`は両方をローカル実行用にアドホック署名します。
+
 ## ビルドと検証
 
 ### Spotlight・Raycastから起動するためのインストール
 
-`install.sh` はReleaseビルドしたアプリを `~/Applications` に配置します。以後はSpotlight・Raycastから `StorageScope` を検索して起動できます。コードの変更を反映するときは、アプリを終了してから再実行してください。配置後の自動起動は行いません。
+`install.sh` はReleaseビルドしたアプリを `~/Applications` に配置します。以後はSpotlight・Raycastから `StorageScope` を検索して起動できます。コードの変更を反映するときは、そのまま再実行してください。起動中のアプリは配置直前に自動で強制終了します。配置後の自動起動は行いません。
 
 ```sh
 ./install.sh
 ```
 
-このスクリプトは単体で他のXcodeプロジェクトにもコピーして使えます。スクリプトと同じフォルダにある `.xcworkspace` を優先し、なければ `.xcodeproj` を検出します。プロジェクト・スキーム・macOSアプリの候補が1つなら自動選択し、アプリのファイル名はビルド設定から取得します。候補が複数ある場合は引数で指定します。
+このスクリプトは単体で他のXcodeプロジェクトにもコピーして使えます。スクリプトと同じフォルダにある `.xcworkspace` を優先し、なければ `.xcodeproj` を検出します。プロジェクト・macOSアプリをビルドするスキーム・macOSアプリの候補が1つなら自動選択し、アプリのファイル名はビルド設定から取得します。自動生成された拡張機能スキームは除外するため、Widget Extensionがあっても引数なしで実行できます。候補が複数ある場合は引数で指定します。
 
 ```sh
 ./install.sh --project MyApp.xcodeproj --scheme MyApp
@@ -54,7 +84,7 @@ UIはSwiftUI標準の`NavigationSplitView`、サイドバー`List`、`Table`、`
 
 ビルド成果物は、選択したプロジェクト／ワークスペースの隣の `build/InstallDerivedData/` に保存します。既定では開発チームを指定せず、ローカル実行用のアドホック署名を使います。証明書やプロビジョニングが必要なアプリは `--project-signing` でプロジェクト本来の署名設定を使ってください。配布用の公証は行いません。追加のビルド設定は `-- KEY=VALUE` で渡せます。
 
-更新時は同名・同Bundle IDのアプリを丸ごと置き換えます。同名の別アプリやシンボリックリンクは上書きせず、同じBundle IDのアプリが起動中なら中止します。コピーを完了してから配置先を切り替え、切り替えに失敗した場合は旧アプリを戻します。ユーザーの設定やApplication Support内のデータには触れません。`~/Applications` は通常、管理者権限なしで利用できます。別の配置先を指定する場合は、そのフォルダへの書き込み権限が必要です。
+更新時は同名・同Bundle IDのアプリを丸ごと置き換えます。同名の別アプリやシンボリックリンクは上書きしません。コピーを完了した後、同じBundle IDで起動しているすべてのアプリを強制終了し、終了を確認してから配置先を切り替えます。5秒以内に終了を確認できない場合は中止し、切り替えに失敗した場合は旧アプリを戻します。ユーザーの設定やApplication Support内のデータには触れません。`~/Applications` は通常、管理者権限なしで利用できます。別の配置先を指定する場合は、そのフォルダへの書き込み権限が必要です。
 
 検索への反映には時間がかかる場合があります。Raycastで見つからない場合はApplicationsの検索対象に `~/Applications` が含まれているか確認してください。StorageScopeのフルディスクアクセスが必要な場合は、配置先のアプリをシステム設定に追加してください。
 
@@ -85,9 +115,14 @@ bash Tests/run-tests.sh
 
 Testsは一時ディレクトリ内に実ファイルを作り、割当容量、ハードリンク、隠し項目、シンボリックリンク、疎ファイル、アクセス拒否、深い階層、キャンセル、画面用状態、日時とサイズによる整理候補の判定、保護対象、確認後の変更検出、部分失敗、復元、同名衝突（確認直後の作成を含む）、保存場所の差し替え、履歴の再読み込み・破損を検証します。ゴミ箱操作はテスト用の処理に置き換え、ユーザーのファイルをゴミ箱へ移動するテストは実行しません。Debugビルドは `--scan /absolute/path` で指定フォルダを解析して起動することもできます。
 
+ウィジェットの容量計算・境界値・起動ディスク選択・取得失敗、プレビューと実データの分離、更新要求・再取得・復旧もユニットテストで確認します。インストーラーは模擬`xcodebuild`を使い、アプリと拡張機能がある場合の自動選択、複数候補、明示指定を検証します。強制終了・終了待ち・タイムアウトはAppKitのモックで検証し、一時ディレクトリ内の模擬アプリで配置の順序や失敗時の保護も確認します。実アプリの起動・終了やシステムへの登録は行いません。
+
+描画回帰テストは`ImageRenderer`で小・中・大、ライト／ダーク、空き容量0・50・100%、取得失敗、長いボリューム名の計30パターンを確認します。空白画像・未対応ビューの黄色い禁止マーク・外縁へのはみ出しを検出します。`STORAGE_WIDGET_RENDER_OUTPUT=/tmp/StorageWidgetSnapshots bash Tests/run-tests.sh`で確認用PNGも出力できます。表示を変更した際は、Macの`/System/Library/CoreServices/WidgetKit Simulator.app`でもStorageScopeを選び、実際のExtensionが生成する「Timeline」を小・中・大に切り替え、Reload後の容量・ゲージ・更新時刻を確認してください。通常のアプリ内で`NSHostingView`が描画できるだけでは、ウィジェット対応の確認にはなりません。検証後は起動したアプリとWidgetKit Simulatorを終了します。
+
 ## 集計の意味と制限
 
 - `fstatat` / `openat` / `readdir` をバックグラウンドTaskで実行します。ファイル内容は読みません。進捗通知は約150msに1回、キャンセル時は読み取れた部分の結果を残します。
+- iCloudやDropboxなどの未ダウンロード項目を、スキャンのためにダウンロードしません。macOSのファイル取得をスキャン中に抑止し、未取得フォルダには入りません。ファイルはローカルにあるメタデータと割当容量だけを集計し、取得が必要なフォルダ内は未集計として「詳細」に表示します。ダウンロード済みの項目は通常どおり集計します。設定変更は不要です。[Appleのdatalessファイルへの対応指針](https://developer.apple.com/documentation/technotes/tn3150-getting-ready-for-data-less-files)を使用し、[HIGのiCloud](https://developer.apple.com/design/human-interface-guidelines/icloud)にある端末容量・通信量への配慮に沿っています。
 - ディスク上のサイズは `st_blocks × 512`。同一デバイス・inodeのハードリンクは割当容量を一度だけ計上します。論理サイズは各パスの長さなので、両者は異なります。
 - シンボリックリンクを追わず、マウントされた別ボリュームを跨ぎません。開いたディレクトリのinodeを再確認し、走査中の差し替えを検出します。
 - 解析する項目数に上限はなく、階層は128階層までです（深さの分だけディレクトリを開いたまま走査するため）。上限に達した部分は未集計として明示されます。エラーは2,000件まで個別表示し、それ以降の件数も示します。
@@ -97,15 +132,20 @@ Testsは一時ディレクトリ内に実ファイルを作り、割当容量、
 - ゴミ箱操作はホーム配下のDesktop、Documents、Downloads、Movies、Music、Pictures、Library/Caches、Library/Logsの**通常の子ファイル**に限定します。フォルダ、解析ルート、システム、パッケージ内部、アプリのデータベース、シンボリックリンク、ハードリンク、ロックされたファイル、検出できたクラウド項目は保護します。スキャン時と確認時・移動直前で識別子・サイズ・更新情報・親パス等を再確認し、変化を検出した項目は移動しません。最終検証と同期のゴミ箱API呼び出しを同じワーカー内で続けて実行します。OSへのパス指定操作のため、外部プロセスとの競合を完全に原子的に排除する保証はありません。
 - アプリから復元できるのは、この機能を追加した後に移動先と識別情報を記録できたファイルです。履歴を取得できない過去のゴミ箱項目の元の場所は推測しません。履歴はユーザーのApplication Support配下に保存し、履歴の読み書きに失敗した場合は新たなゴミ箱移動を止めます。復元先のフォルダ作成、別名保存、別ボリュームへのコピーは行いません。
 - 最終アクセス日時は利用実態を完全には表しません。「古い」候補はアクセス・更新・作成がすべて指定期間より前であることを条件にし、日時の欠損・未来日時を除外します。サイズだけの候補も表示します。内容の重複、バックアップの有無、使用中かどうか、再取得可能性は判定しません。使用中のファイルの書き換えが更新情報に即座に反映されない場合もあるため、関連するアプリを終了してから整理してください。
-- ファイルシステム全体を調べる用途のためApp Sandboxは無効です。macOSのTCC・フルディスクアクセス・通常のファイル権限はそのまま適用されます。現状はローカル実行用で、Developer ID署名・公証・配布用パッケージは含みません。
+- メインアプリはファイルシステム全体を調べる用途のためApp Sandboxは無効です。容量情報だけを取得するWidget ExtensionはApp Sandboxを有効にしています。macOSのTCC・フルディスクアクセス・通常のファイル権限はそのまま適用されます。現状はローカル実行用で、Developer ID署名・公証・配布用パッケージは含みません。
 
 PrivacyInfo.xcprivacyには、ユーザーに表示するアクセス・更新・作成日時とディスク容量の利用目的を宣言しています。利用理由は[AppleのAPI利用理由一覧](https://developer.apple.com/documentation/bundleresources/app-privacy-configuration/nsprivacyaccessedapitypes/nsprivacyaccessedapitypereasons)、アクセス設計は[Appleのファイルアクセス保護の説明](https://support.apple.com/guide/security/secddd1d86a6/web)を参照しています。
 
 ## 構成
 
 - `StorageScanner.swift` — POSIX走査・容量集計・キャンセル
+- `Shared/VolumeInfo.swift` — アプリとウィジェット共通のボリューム容量取得・空き割合
+- `StorageWidgetExtension/` — 小・中・大のWidgetKit表示、更新タイムライン、Sandbox・プライバシー設定
 - `StorageStore.swift` — 状態管理・検索・探索・整理対象の選択・AppKit操作
 - `CleanupPolicy.swift` — 日時・サイズ・保存場所による整理候補の判定
+- `ExternalStorage.swift` — 外付けボリュームの検出・変更監視・媒体と物理ディスクの情報
+- `RelocationPolicy.swift` — 移動候補の理由・容量条件・保護対象の判定
+- `RelocationStore.swift` / `RelocationView.swift` — 接続先別の候補評価・検索・Finderでの確認
 - `TrashSafety.swift` — 保護条件・確認用スナップショット・移動前の再検証
 - `TrashExecutor.swift` — ワーカー上の最終検証・同期のゴミ箱移動（完全削除へのフォールバックなし）
 - `RestoreSafety.swift` — 記録と現物の照合・上書きしない元の場所への復元

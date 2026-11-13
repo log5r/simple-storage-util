@@ -74,7 +74,13 @@ struct StorageStoreTests {
         }
         try expect(StorageStore.scanDestination(for: downloads).path == downloads.standardizedFileURL.path,
                    "Explicit folder selection must be preserved")
-        print("PASS startup-disk destination and explicit folder selection")
+        let inaccessiblePolicy = LocalFileAccess(getPolicy: { -1 }, setPolicy: { _ in
+            fatalError("A failed policy read must not change the thread policy")
+        })
+        let unnormalized = downloads.appendingPathComponent("Nested/../Small.txt", isDirectory: false)
+        try expect(StorageStore.scanDestination(for: unnormalized, access: inaccessiblePolicy) == unnormalized,
+                   "Failed protection must leave the path untouched for the scanner to reject safely")
+        print("PASS startup-disk destination, explicit folder selection, and protected path normalization")
 
         let store = StorageStore()
         try expect(!store.isScanning && !store.hasResults, "Initial state must not start an unsolicited scan")

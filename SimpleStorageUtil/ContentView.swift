@@ -55,6 +55,7 @@ struct ContentView: View {
         .onAppear {
             guard !didHandleLaunch else { return }
             didHandleLaunch = true
+            store.relocation.startMonitoring()
             #if DEBUG
             let arguments = ProcessInfo.processInfo.arguments
             if let index = arguments.firstIndex(of: "--scan"), arguments.indices.contains(index + 1) {
@@ -192,7 +193,10 @@ struct ContentView: View {
                         Text("元の場所へ復元中… \(store.restoreProgress.formatted()) 件処理済み")
                     }
                 }
-                if let result = store.result {
+                if store.route == .relocation {
+                    if let result = store.result, !result.issues.isEmpty || result.wasCancelled { partialNotice }
+                    RelocationView(store: store, model: store.relocation)
+                } else if let result = store.result {
                     if !result.issues.isEmpty || result.wasCancelled { partialNotice }
                     if store.route == .cleanup {
                         CleanupView(store: store)
@@ -224,6 +228,7 @@ struct ContentView: View {
         case .largeFiles: return "スキャンした範囲の上位2,000ファイルを、ディスク上のサイズ順に表示します。"
         case .systemData: return "Library、キャッシュ、開発データの内訳を、実際のフォルダから確認します。"
         case .cleanup: return "利用の記録・サイズ・保存場所から、内容を確認したいファイルを探します。候補は不要と断定したものではありません。"
+        case .relocation: return "接続した外付けストレージに合わせて、移動を検討できるファイルと理由を表示します。内容と保存場所をFinderで確認できます。"
         }
     }
 
@@ -301,7 +306,7 @@ struct ContentView: View {
     private var partialNotice: some View {
         GroupBox {
             HStack(alignment: .top, spacing: 12) {
-                Label(store.result?.wasCancelled == true ? "中断するまでに読み取れた範囲の結果です。" : "読み取れない項目があります。集計はアクセス可能な範囲です。", systemImage: "exclamationmark.shield")
+                Label(store.result?.wasCancelled == true ? "中断するまでに読み取れた範囲の結果です。" : "省略した項目があります。集計は読み取れた範囲の結果です。", systemImage: "info.circle")
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 0)
                 Button("詳細…") { store.showIssues = true }.buttonStyle(.bordered)
@@ -368,19 +373,36 @@ struct ContentView: View {
                     .font(.headline).textSelection(.enabled)
                 LabeledContent("種類", value: entry.isSymbolicLink ? "シンボリックリンク" : entry.isDirectory ? "フォルダ" : "ファイル")
                 LabeledContent("ディスク上", value: spaceString(entry.allocatedSize))
-                LabeledContent("論理サイズ", value: spaceString(entry.logicalSize))
-                if entry.isDirectory { LabeledContent("ファイル数", value: entry.fileCount.formatted()) }
+                LabeledContent("論理サイズ", value: entry.isDirectory && entry.isDataless ? "未集計" : spaceString(entry.logicalSize))
+                if entry.isDirectory {
+                    LabeledContent("ファイル数", value: entry.isDataless ? "未集計" : entry.fileCount.formatted())
+                }
                 LabeledContent("最終アクセス", value: entry.accessedAt.map { $0.formatted(.dateTime.year().month().day().hour().minute()) } ?? "不明")
                 LabeledContent("更新日時", value: entry.modifiedAt.map { $0.formatted(.dateTime.year().month().day().hour().minute()) } ?? "不明")
                 LabeledContent("作成日時", value: entry.createdAt.map { $0.formatted(.dateTime.year().month().day().hour().minute()) } ?? "不明")
-                if !entry.isAccessible { LabeledContent("アクセス", value: "制限あり") }
+                if entry.isDataless {
+                    LabeledContent("クラウド", value: "未ダウンロード")
+                    if entry.isDirectory {
+                        Text("ダウンロードを避けるため、このフォルダ内は集計していません。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                } else if !entry.isAccessible {
+                    LabeledContent("集計", value: "一部未集計")
+                }
             } header: {
                 Text("インスペクタ")
             }
             Section("保存場所") {
                 Text(entry.url.path).font(.callout.monospaced()).textSelection(.enabled)
             }
-            if let assessment = store.cleanupAssessment(for: entry) {
+            if store.route == .relocation, let assessment = store.relocation.assessment(for: entry) {
+                Section("移動候補の理由") {
+                    ForEach(assessment.reasons, id: \.self) { Text($0) }
+                    ForEach(assessment.cautions, id: \.self) { caution in
+                        Label(caution, systemImage: "info.circle").foregroundStyle(.secondary)
+                    }
+                }
+            } else if store.route != .relocation, let assessment = store.cleanupAssessment(for: entry) {
                 Section("整理候補の理由") {
                     ForEach(assessment.reasons, id: \.self) { Text($0) }
                     ForEach(assessment.cautions, id: \.self) { caution in
@@ -400,12 +422,16 @@ struct ContentView: View {
                     .buttonStyle(.borderedProminent)
                 }
                 Button { store.reveal(entry) } label: { Label("Finderで表示", systemImage: "arrow.up.forward.square") }
-                Button(role: .destructive) { store.trashSelected() } label: {
-                    Label("ゴミ箱に移動…", systemImage: "trash")
+                if store.route != .relocation {
+                    Button(role: .destructive) { store.trashSelected() } label: {
+                        Label("ゴミ箱に移動…", systemImage: "trash")
+                    }
+                    .disabled(!store.canTrash(entry) || store.isScanning)
                 }
-                .disabled(!store.canTrash(entry) || store.isScanning)
             } footer: {
-                if let reason = store.trashRestriction(entry) {
+                if store.route == .relocation {
+                    Text("移動する前に、関連アプリからの参照と移動先の保存条件を確認してください。")
+                } else if let reason = store.trashRestriction(entry) {
                     Label(reason, systemImage: "lock.shield")
                 } else {
                     Text("移動前に確認します。空き容量を増やすには、Finderでゴミ箱を空にしてください。")
@@ -440,7 +466,7 @@ struct ContentView: View {
     private var issuesSheet: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("スキャンの範囲とアクセス").font(.title2).accessibilityAddTraits(.isHeader)
-            Text(store.shouldSuggestFullDiskAccess
+            Text(store.shouldSuggestFullDiskAccess && !store.permissionIssues.isEmpty
                  ? "アクセス拒否・スキップ・中断した領域は、サイズに含まれない場合があります。必要な場合はフルディスクアクセスを許可してから再スキャンしてください。"
                  : "アクセス拒否・スキップ・中断した領域は、サイズに含まれない場合があります。")
                 .foregroundStyle(.secondary)
@@ -455,7 +481,7 @@ struct ContentView: View {
                 .padding(.vertical, 4)
             }
             HStack {
-                if store.shouldSuggestFullDiskAccess {
+                if store.shouldSuggestFullDiskAccess && !store.permissionIssues.isEmpty {
                     Button { openAccessGuideAfterSheet() } label: { Label("アクセスを許可する方法を見る", systemImage: "lock.shield") }
                 }
                 Spacer()
@@ -473,6 +499,7 @@ struct ContentView: View {
             Form {
                 Section("ディスク上のサイズを集計") {
                     Text("ファイルの割当ブロックを集計します。ハードリンクは重複計上せず、シンボリックリンクや別のボリュームは辿りません。圧縮・スパースファイルの論理サイズとは異なります。")
+                    Text("iCloudやDropboxなどの未ダウンロード項目を、スキャンのためにダウンロードしません。取得が必要なフォルダ内は省略し、読み取れる情報だけを集計します。")
                 }
                 Section("ボリュームの使用量と解析結果は別のもの") {
                     Text("上部の使用量はボリューム全体の値です。解析結果は選んだフォルダとアクセス可能な範囲の値です。APFSの共有ブロック、スナップショット、削除可能領域などにより、合計は設定アプリや実際に解放される容量と一致しないことがあります。")
@@ -522,7 +549,15 @@ private struct EntryTable: View {
                                 .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                         }
                     }
-                    if !entry.isAccessible { Image(systemName: "lock.fill").accessibilityLabel("アクセス制限あり") }
+                    if entry.isDataless {
+                        Image(systemName: "icloud").foregroundStyle(.secondary)
+                            .help("未ダウンロード。取得せずに集計します。")
+                            .accessibilityLabel("未ダウンロード")
+                    } else if !entry.isAccessible {
+                        Image(systemName: "info.circle").foregroundStyle(.secondary)
+                            .help("この項目には未集計の部分があります。")
+                            .accessibilityLabel("一部未集計")
+                    }
                     Spacer(minLength: 0)
                     if entry.isDirectory && !entry.isSymbolicLink {
                         Button { store.navigate(to: entry) } label: { Image(systemName: "chevron.right") }
