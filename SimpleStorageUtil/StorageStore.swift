@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import UniformTypeIdentifiers
 
 /// All routes use the same point-in-time file inventory.
 enum StorageRoute: String, CaseIterable, Identifiable {
@@ -193,6 +194,8 @@ final class StorageStore: ObservableObject {
     @Published private(set) var isCancelling = false
     @Published private(set) var isTrashing = false
     @Published private(set) var isRestoring = false
+    @Published private(set) var isExportingReport = false
+    @Published private(set) var exportedReportURL: URL?
     @Published var selectedEntryID: String?
     @Published var currentDirectoryID: String?
     @Published var searchText = "" {
@@ -272,14 +275,19 @@ final class StorageStore: ObservableObject {
     private var scanID = UUID()
     private var hasAutomaticallyPresentedAccessGuide = false
     private let checkFullDiskAccess: () -> FullDiskAccessStatus
+    private let writeReport: @Sendable (ScanResult, URL) throws -> Void
 
     init(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
          recycle: (@MainActor (URL) async -> TrashRecycleResult)? = nil,
          restoreJournalURL: URL? = nil,
-         checkFullDiskAccess: (() -> FullDiskAccessStatus)? = nil) {
+         checkFullDiskAccess: (() -> FullDiskAccessStatus)? = nil,
+         writeReport: @escaping @Sendable (ScanResult, URL) throws -> Void = {
+             try StorageReport.write(result: $0, to: $1)
+         }) {
         self.homeDirectory = homeDirectory
         self.relocation = RelocationStore(homeDirectory: homeDirectory)
         self.recycle = recycle
+        self.writeReport = writeReport
         self.checkFullDiskAccess = checkFullDiskAccess ?? { FullDiskAccessProbe.check(homeDirectory: homeDirectory) }
         self.restoreJournal = RestoreJournal(url: restoreJournalURL ?? homeDirectory
             .appendingPathComponent("Library/Application Support", isDirectory: true)
@@ -372,6 +380,11 @@ final class StorageStore: ObservableObject {
     }
 
     var hasResults: Bool { result != nil }
+    var canExportReport: Bool {
+        result != nil && !isScanning && !isTrashing && !isRestoring && !isExportingReport
+            && pendingTrashPlan == nil && trashReport == nil
+            && !showIssues && !showAccessGuide && !showRestoreHistory
+    }
     var scannedBytes: Int64 { result?.root.allocatedSize ?? progress.bytesScanned }
     var scannedFiles: Int { result?.root.fileCount ?? progress.filesScanned }
     var isPartial: Bool { result.map { $0.wasCancelled || !$0.issues.isEmpty } ?? false }
@@ -388,7 +401,8 @@ final class StorageStore: ObservableObject {
     }
 
     func scan(url: URL? = nil) {
-        guard !isTrashing, !isRestoring, pendingTrashPlan == nil else { return }
+        guard !isTrashing, !isRestoring, !isExportingReport, pendingTrashPlan == nil else { return }
+        exportedReportURL = nil
         scanTask?.cancel()
         cleanupTask?.cancel()
         cleanupTask = nil
@@ -471,12 +485,57 @@ final class StorageStore: ObservableObject {
         scanTask?.cancel()
     }
 
+    func exportReport() {
+        guard canExportReport, let result, NSApp.keyWindow?.attachedSheet == nil,
+              NSApp.keyWindow?.sheetParent == nil else { return }
+        // Keep the captured inventory alive and prevent a rescan while the
+        // native panel runs its event loop or the background writer is active.
+        isExportingReport = true
+        let panel = NSSavePanel()
+        panel.title = "レポートを書き出す"
+        panel.prompt = "書き出す"
+        panel.message = "解析した範囲のすべての項目をJSON形式で保存します。"
+        panel.allowedContentTypes = [.json]
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = StorageReport.suggestedFileName(for: result)
+        guard panel.runModal() == .OK, let destination = panel.url else {
+            isExportingReport = false
+            return
+        }
+        writeCapturedReport(result, to: destination)
+    }
+
+    /// The same export path without a panel, also used by state tests.
+    func exportReport(to destination: URL) {
+        guard canExportReport, let result else { return }
+        isExportingReport = true
+        writeCapturedReport(result, to: destination)
+    }
+
+    private func writeCapturedReport(_ result: ScanResult, to destination: URL) {
+        exportedReportURL = nil
+        errorMessage = nil
+        let write = writeReport
+        let worker = Task.detached(priority: .userInitiated) {
+            try write(result, destination)
+        }
+        Task {
+            defer { isExportingReport = false }
+            do {
+                try await worker.value
+                exportedReportURL = destination
+            } catch {
+                errorMessage = "レポートを書き出せませんでした。\n\(error.localizedDescription)"
+            }
+        }
+    }
+
     func chooseFolder() {
         requestFolderAccess(for: rootURL)
     }
 
     func requestFolderAccess(for proposedURL: URL? = nil) {
-        guard !isTrashing, !isRestoring, pendingTrashPlan == nil else { return }
+        guard !isTrashing, !isRestoring, !isExportingReport, pendingTrashPlan == nil else { return }
         let panel = NSOpenPanel()
         panel.title = "フォルダへのアクセスを許可"
         panel.prompt = "選択して分析"
@@ -505,7 +564,7 @@ final class StorageStore: ObservableObject {
     }
 
     func requestFullDiskScan() {
-        guard !isTrashing, !isRestoring, pendingTrashPlan == nil else { return }
+        guard !isTrashing, !isRestoring, !isExportingReport, pendingTrashPlan == nil else { return }
         accessGuideForFullDiskScan = true
         showAccessGuide = true
     }
@@ -657,7 +716,7 @@ final class StorageStore: ObservableObject {
     }
 
     func toggleCleanupSelection(_ entry: StorageEntry) {
-        guard !isTrashing, !isRestoring, !isScanning, !isEvaluatingCleanup, pendingTrashPlan == nil else { return }
+        guard !isTrashing, !isRestoring, !isScanning, !isExportingReport, !isEvaluatingCleanup, pendingTrashPlan == nil else { return }
         let id = entry.id
         if selectedCleanupIDs.contains(id) {
             selectedCleanupIDs.remove(id)
@@ -678,7 +737,7 @@ final class StorageStore: ObservableObject {
 
     /// Rendering may reuse this result; every action still checks live metadata.
     func cleanupDisplayRestriction(_ entry: StorageEntry) -> String? {
-        if isScanning || isTrashing || isRestoring { return trashRestriction(entry) }
+        if isScanning || isTrashing || isRestoring || isExportingReport { return trashRestriction(entry) }
         if let cached = cleanupDisplayEligibility[entry.id] { return cached.reason }
         let reason = trashRestriction(entry)
         cleanupDisplayEligibility[entry.id] = CleanupDisplayEligibility(reason: reason)
@@ -686,6 +745,7 @@ final class StorageStore: ObservableObject {
     }
 
     func trashRestriction(_ entry: StorageEntry) -> String? {
+        if isExportingReport { return "レポートの書き出しが完了するまでお待ちください。" }
         if isTrashing { return "ゴミ箱への移動が完了するまでお待ちください。" }
         if isRestoring { return "復元が完了するまでお待ちください。" }
         if isScanning { return "分析の完了後に操作できます。" }
@@ -708,7 +768,7 @@ final class StorageStore: ObservableObject {
     }
 
     func prepareTrash(_ entries: [StorageEntry]) {
-        guard !isScanning, !isTrashing, !isRestoring, pendingTrashPlan == nil, let result else { return }
+        guard !isScanning, !isTrashing, !isRestoring, !isExportingReport, pendingTrashPlan == nil, let result else { return }
         guard !entries.isEmpty else { return }
         let anchor = result.root.scanAnchor
         guard entries.allSatisfy({ $0.scanAnchor === anchor }) else {
@@ -731,7 +791,7 @@ final class StorageStore: ObservableObject {
     }
 
     func confirmTrash(planID: UUID, acknowledged: Bool) {
-        guard acknowledged, !isScanning, !isTrashing, !isRestoring, let plan = pendingTrashPlan,
+        guard acknowledged, !isScanning, !isTrashing, !isRestoring, !isExportingReport, let plan = pendingTrashPlan,
               plan.id == planID,
               let scanRoot = result?.root.url else { return }
         let journalLock: RestoreJournalLock
@@ -808,7 +868,7 @@ final class StorageStore: ObservableObject {
     /// UUIDs identify the exact records reviewed by the sheet. Unknown or duplicate
     /// IDs fail the entire request, and a second submission cannot start a worker.
     func restore(recordIDs: [UUID], acknowledged: Bool) {
-        guard acknowledged, !isTrashing, !isRestoring, !isScanning,
+        guard acknowledged, !isTrashing, !isRestoring, !isScanning, !isExportingReport,
               pendingTrashPlan == nil, !recordIDs.isEmpty else { return }
         let reviewedRecords = recordIDs.compactMap { id in restoreRecords.first { $0.id == id } }
         let journalLock: RestoreJournalLock

@@ -121,6 +121,11 @@ struct ContentView: View {
                     .help("スキャン（⌘R）")
                     .disabled(scanActionsDisabled)
             }
+            Button { store.exportReport() } label: {
+                Label("レポートを書き出す…", systemImage: "square.and.arrow.up")
+            }
+            .help("解析結果をJSON形式で書き出す")
+            .disabled(!store.canExportReport)
         }
         ToolbarItem(placement: .automatic) {
             Button { inspectorVisible.toggle() } label: {
@@ -158,7 +163,7 @@ struct ContentView: View {
                 Button { store.showRestoreHistory = true } label: {
                     Label("移動したファイルを復元…", systemImage: "arrow.uturn.backward")
                 }
-                .disabled(store.isTrashing || store.isRestoring || store.pendingTrashPlan != nil || store.trashReport != nil)
+                .disabled(store.isTrashing || store.isRestoring || store.isExportingReport || store.pendingTrashPlan != nil || store.trashReport != nil)
             }
             Section("アクセスとヘルプ") {
                 Button { store.presentAccessGuide() } label: {
@@ -193,6 +198,21 @@ struct ContentView: View {
                         Text("元の場所へ復元中… \(store.restoreProgress.formatted()) 件処理済み")
                     }
                 }
+                if store.isExportingReport {
+                    HStack(spacing: 12) {
+                        ProgressView().controlSize(.small)
+                        Text("レポートを書き出しています…")
+                    }
+                } else if let destination = store.exportedReportURL {
+                    HStack {
+                        Label("レポートを保存しました", systemImage: "checkmark.circle")
+                        Text(destination.lastPathComponent).lineLimit(1).truncationMode(.middle)
+                        Button("Finderで表示") {
+                            NSWorkspace.shared.activateFileViewerSelecting([destination])
+                        }
+                    }
+                    .font(.callout)
+                }
                 if store.route == .relocation {
                     if let result = store.result, !result.issues.isEmpty || result.wasCancelled { partialNotice }
                     RelocationView(store: store, model: store.relocation)
@@ -219,7 +239,7 @@ struct ContentView: View {
     }
 
     private var scanActionsDisabled: Bool {
-        store.isScanning || store.isTrashing || store.isRestoring || store.pendingTrashPlan != nil
+        store.isScanning || store.isTrashing || store.isRestoring || store.isExportingReport || store.pendingTrashPlan != nil
     }
 
     private var routeDescription: String {
