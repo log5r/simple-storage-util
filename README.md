@@ -123,11 +123,11 @@ Xcodeでは`StorageWidgetExtension/StorageWidget.swift`の小・中・大のPrev
 
 ### 開発中の起動とテスト
 
-ターミナルからは `start.sh` でビルドして起動できます。引数に `rebuild` を指定すると、clean・再ビルドが成功してから起動します。ビルド成果物は `build/DerivedData/` に保存します。
+ターミナルからは `start.sh` でビルドして起動できます。引数に `rebuild` を指定すると、clean・再ビルドが成功した後、`install.sh --app` でアプリを `~/Applications` に配置し、配置したアプリを起動します。起動中のStorageScopeは配置直前に強制終了します。ビルド成果物は `build/DerivedData/` に保存します。
 
 ```sh
 ./start.sh          # 差分ビルドして起動
-./start.sh rebuild  # clean・再ビルドして起動
+./start.sh rebuild  # clean・再ビルドし、~/Applicationsへ配置して起動
 ```
 
 開発チームは指定していません。ローカル実行ではアドホック署名を使います。Xcodeで署名設定を求められる場合は、ターゲットの「Signing & Capabilities」で「Sign to Run Locally」を選択してください。Apple Development署名を使う場合は自分のTeamを選択し、その際に追加される個人の署名設定はコミットに含めないでください。以下のコマンドでは、開発チームを指定せず署名なしでビルドできます。

@@ -6,6 +6,7 @@ STORAGE_TEST_BUILD="$(mktemp -d "${TMPDIR:-/tmp}/SimpleStorageUtil-tests.XXXXXX"
 trap 'rm -rf "$STORAGE_TEST_BUILD"' EXIT
 
 bash "$STORAGE_PROJECT_ROOT/Tests/InstallScriptTests.sh"
+bash "$STORAGE_PROJECT_ROOT/Tests/StartScriptTests.sh"
 
 xcrun swiftc -swift-version 5 \
   -module-cache-path "$STORAGE_TEST_BUILD/module-cache" \
