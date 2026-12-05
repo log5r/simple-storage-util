@@ -34,6 +34,9 @@ enum StorageSizeStatus: Sendable {
     case complete
     case partial
     case unknown
+    /// A mount point of another volume, intentionally left out of this scan.
+    /// Its contents are not counted, and that is not a read failure.
+    case otherVolume
 }
 
 /// A point-in-time view of a filesystem entry. Sizes are bytes, not rounded units.
@@ -73,11 +76,14 @@ final class StorageEntry: Identifiable, Sendable {
     var modifiedAt: Date? { Self.date(modifiedSeconds) }
     var createdAt: Date? { Self.date(createdSeconds) }
     var isDataless: Bool { snapshot.map { $0.flags & UInt32(SF_DATALESS) != 0 } ?? false }
+    var isOtherVolume: Bool { sizeStatus == .otherVolume }
 
+    /// `isOtherVolume` marks an intentionally skipped mount point. It counts as
+    /// accessible so that its parents keep a complete size.
     init(name: String, parent: StoragePath, isDirectory: Bool, isSymbolicLink: Bool,
          allocatedSize: Int64, logicalSize: Int64, modifiedAt: Date?, children: [StorageEntry],
          fileCount: Int, isAccessible: Bool, accessedAt: Date? = nil, createdAt: Date? = nil,
-         snapshot: FileSnapshot? = nil) {
+         snapshot: FileSnapshot? = nil, isOtherVolume: Bool = false) {
         self.name = name
         self.parent = parent
         self.isDirectory = isDirectory
@@ -87,8 +93,10 @@ final class StorageEntry: Identifiable, Sendable {
         self.modifiedSeconds = modifiedAt?.timeIntervalSince1970 ?? .nan
         self.children = children
         self.fileCount = fileCount
-        self.isAccessible = isAccessible
-        if isAccessible {
+        self.isAccessible = isAccessible || isOtherVolume
+        if isOtherVolume {
+            self.sizeStatus = .otherVolume
+        } else if isAccessible {
             self.sizeStatus = .complete
         } else {
             // Successful empty directories and zero-byte files are measured,
@@ -174,6 +182,9 @@ enum ScanIssueKind: String, Sendable {
     case permissionDenied
     /// Intentionally omitted to preserve the user's local download state.
     case cloudNotDownloaded
+    /// A mount point of another volume. Informational: the scanned volume
+    /// itself was still read completely.
+    case otherVolume
     case other
 }
 
@@ -203,6 +214,12 @@ struct ScanResult: Sendable {
     let startedAt: Date
     let finishedAt: Date
     let wasCancelled: Bool
+
+    /// True when something within the scanned volume could not be measured.
+    /// Skipping other volumes' mount points alone does not make a scan incomplete.
+    var isIncomplete: Bool {
+        wasCancelled || issues.contains { $0.kind != .otherVolume }
+    }
 }
 
 /// Only metadata and locally available directories are read. These operations
@@ -218,6 +235,9 @@ struct StorageScanOperations: Sendable {
     var readDirectory: @Sendable (UnsafeMutablePointer<DIR>) -> UnsafeMutablePointer<dirent>? = {
         readdir($0)
     }
+    /// The process's open-file limit after any adjustment. Traversal keeps one
+    /// directory descriptor open per level, so this bounds the scan depth.
+    var descriptorLimit: @Sendable () -> Int = { StorageScanner.prepareDescriptorLimit() }
 }
 
 /// Call from a detached Task. No file contents are opened, symbolic links are
@@ -230,6 +250,34 @@ enum StorageScanner {
         scanOnCurrentThread(url: url, fileAccess: fileAccess, operations: operations, progress: progress)
     }
 
+    /// Deepest nesting traversed even when the descriptor limit allows more.
+    static let maximumDepth = 128
+    /// Raised soft limit for open files. The macOS default (256) leaves little
+    /// room once a deep scan holds a descriptor per level next to the app's own.
+    static let preferredDescriptorLimit = 4_096
+
+    /// Raise the soft RLIMIT_NOFILE toward `preferredDescriptorLimit`, within
+    /// the hard limit, and return the limit now in effect.
+    static func prepareDescriptorLimit() -> Int {
+        var limit = rlimit()
+        guard getrlimit(RLIMIT_NOFILE, &limit) == 0 else { return 256 }
+        let preferred = rlim_t(preferredDescriptorLimit)
+        if limit.rlim_cur < preferred {
+            var raised = limit
+            raised.rlim_cur = min(preferred, limit.rlim_max)
+            if raised.rlim_cur > limit.rlim_cur, setrlimit(RLIMIT_NOFILE, &raised) == 0 {
+                limit = raised
+            }
+        }
+        return limit.rlim_cur >= rlim_t(Int.max) ? Int.max : Int(limit.rlim_cur)
+    }
+
+    /// Keep at least half of the descriptors for the rest of the app (widgets,
+    /// panels, the restore journal), and never fewer than a usable depth.
+    static func depthLimit(descriptorLimit: Int) -> Int {
+        min(maximumDepth, max(16, descriptorLimit / 2))
+    }
+
     private static func scanOnCurrentThread(url: URL, fileAccess: LocalFileAccess,
                                             operations: StorageScanOperations,
                                             progress: @escaping @Sendable (ScanProgress) -> Void) -> ScanResult {
@@ -239,7 +287,9 @@ enum StorageScanner {
                 // Protection includes root lookup: an intermediate folder may
                 // be dataless even when the user selects a path beneath it.
                 let rootURL = url.standardizedFileURL
-                let scanner = Traversal(rootURL: rootURL, operations: operations, progress: progress)
+                let scanner = Traversal(rootURL: rootURL, operations: operations,
+                                        maximumDepth: depthLimit(descriptorLimit: operations.descriptorLimit()),
+                                        progress: progress)
                 scanner.emitProgress(path: rootURL.path, force: true)
                 let root = scanner.visitRoot()
                 scanner.emitProgress(path: rootURL.path, force: true)
@@ -280,12 +330,14 @@ private final class Traversal {
     private var bytesScanned: Int64 = 0
     private var lastProgress = Date.distantPast
     // Each level holds one directory descriptor open, so depth bounds descriptor use.
-    private let maximumDepth = 128
+    private let maximumDepth: Int
     private let maximumIssues = 2_000
 
-    init(rootURL: URL, operations: StorageScanOperations, progress: @escaping @Sendable (ScanProgress) -> Void) {
+    init(rootURL: URL, operations: StorageScanOperations, maximumDepth: Int,
+         progress: @escaping @Sendable (ScanProgress) -> Void) {
         self.rootURL = rootURL
         self.operations = operations
+        self.maximumDepth = maximumDepth
         self.progress = progress
     }
 
@@ -326,6 +378,8 @@ private final class Traversal {
             message = "項目が見つかりません。スキャン中に移動または削除された可能性があります。"
         case ELOOP:
             message = "シンボリックリンクへの変更を検出したため、読み取りを省略しました。"
+        case EMFILE, ENFILE:
+            message = "同時に開けるファイル数の上限に達したため省略しました。このフォルダを個別に解析してください。"
         default:
             message = String(cString: strerror(code))
         }
@@ -341,7 +395,7 @@ private final class Traversal {
 
     private func entry(name: String, parent: StoragePath, metadata: stat? = nil, children: [StorageEntry] = [],
                        allocated: Int64 = 0, logical: Int64 = 0, count: Int = 0,
-                       accessible: Bool = false) -> StorageEntry {
+                       accessible: Bool = false, otherVolume: Bool = false) -> StorageEntry {
         let mode = metadata.map { $0.st_mode & mode_t(S_IFMT) }
         let date = metadata.flatMap { FileTimestamp.date($0.st_mtimespec) }
         return StorageEntry(name: name, parent: parent,
@@ -351,7 +405,8 @@ private final class Traversal {
                             fileCount: count, isAccessible: accessible,
                             accessedAt: metadata.flatMap { FileTimestamp.date($0.st_atimespec) },
                             createdAt: metadata.flatMap { FileTimestamp.date($0.st_birthtimespec) },
-                            snapshot: metadata.map { FileSnapshot(metadata: $0) })
+                            snapshot: metadata.map { FileSnapshot(metadata: $0) },
+                            isOtherVolume: otherVolume)
     }
 
     /// An explicit heap stack avoids exhausting the small stack of a cooperative
@@ -470,8 +525,10 @@ private final class Traversal {
         let isDirectory = mode == mode_t(S_IFDIR)
         if rootDevice == nil { rootDevice = metadata.st_dev }
         guard metadata.st_dev == rootDevice else {
-            recordIssue(path: path(), message: "別のボリュームのため省略しました。このフォルダを個別に選択して解析できます。")
-            return .entry(entry(name: name, parent: parent, metadata: metadata))
+            // A deliberate boundary, not a read failure: ancestors stay complete.
+            recordIssue(path: path(), message: "別のボリュームのため集計から除外しました。このフォルダを個別に選択して解析できます。",
+                        kind: .otherVolume)
+            return .entry(entry(name: name, parent: parent, metadata: metadata, otherVolume: true))
         }
 
         let identity = FileIdentity(device: metadata.st_dev, inode: metadata.st_ino)

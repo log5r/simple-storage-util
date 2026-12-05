@@ -21,12 +21,35 @@ enum StorageCategoryAnalyzer {
                 pending.append(contentsOf: entry.children)
             }
         }
+        guard let fitted = fitting(totals, within: volume.usedBytes) else { return nil }
         let snapshot = StorageCategorySnapshot(version: 1, date: result.finishedAt,
             volumeTotalBytes: volume.totalBytes,
             amounts: StorageCategory.allCases.compactMap { category in
-                totals[category].map { StorageCategoryAmount(category: category, bytes: $0) }
+                fitted[category].map { StorageCategoryAmount(category: category, bytes: $0) }
             })
         return snapshot.matches(volume) ? snapshot : nil
+    }
+
+    /// APFS clones and other shared blocks are charged in full to every file
+    /// that references them, so per-file `st_blocks` can add up to more than
+    /// the volume actually uses. Measured at the same moment as `usedBytes`,
+    /// such an excess is double counting rather than a stale snapshot: keep the
+    /// categories' proportions and shrink them to the OS's used capacity.
+    static func fitting(_ totals: [StorageCategory: Int64], within usedBytes: Int64) -> [StorageCategory: Int64]? {
+        guard usedBytes >= 0 else { return nil }
+        var sum: Int64 = 0
+        for bytes in totals.values {
+            let (next, overflow) = sum.addingReportingOverflow(max(0, bytes))
+            guard !overflow else { return nil }
+            sum = next
+        }
+        guard sum > usedBytes else { return totals }
+        // bytes <= sum, so each quotient fits in Int64 and the scaled values
+        // round down to a total that never exceeds usedBytes.
+        return totals.mapValues { bytes in
+            let product = max(0, bytes).multipliedFullWidth(by: usedBytes)
+            return sum.dividingFullWidth((high: product.high, low: product.low)).quotient
+        }
     }
 
     static func category(path: String, isDirectory: Bool) -> StorageCategory? {

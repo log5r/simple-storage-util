@@ -180,6 +180,36 @@ struct StorageScannerTests {
         try expect(!deepResult.issues.isEmpty && !deepResult.root.isAccessible, "Excessive nesting must be bounded and reported")
         print("PASS bounded directory depth")
 
+        // A small open-file limit must shrink the depth before openat can fail with EMFILE.
+        let limited = StorageScanOperations(descriptorLimit: { 40 })
+        try expect(StorageScanner.depthLimit(descriptorLimit: 40) == 20, "Half the descriptors must stay with the app")
+        try expect(StorageScanner.depthLimit(descriptorLimit: 0) == 16, "A tiny limit must still allow a usable depth")
+        try expect(StorageScanner.depthLimit(descriptorLimit: Int.max) == StorageScanner.maximumDepth,
+                   "A generous limit must not exceed the fixed maximum depth")
+        let shallowRoot = fixture.appendingPathComponent("limited", isDirectory: true)
+        var shallow = shallowRoot
+        for _ in 0..<25 {
+            shallow.appendPathComponent("d", isDirectory: true)
+        }
+        try fm.createDirectory(at: shallow, withIntermediateDirectories: true)
+        let limitedResult = await StorageScanner.scan(url: shallowRoot, operations: limited) { _ in }
+        try expect(limitedResult.issues.contains { $0.message.contains("階層が深い") } && !limitedResult.root.isAccessible,
+                   "The descriptor budget must bound traversal depth")
+        try expect(!limitedResult.issues.contains { $0.message.contains("上限") },
+                   "Bounding the depth must prevent descriptor exhaustion")
+        let unlimitedResult = await StorageScanner.scan(url: shallowRoot) { _ in }
+        try expect(unlimitedResult.issues.isEmpty && unlimitedResult.root.sizeStatus == .complete,
+                   "The default budget must traverse ordinary nesting completely")
+        var currentLimit = rlimit()
+        try expect(getrlimit(RLIMIT_NOFILE, &currentLimit) == 0, "Cannot read the open-file limit")
+        let prepared = StorageScanner.prepareDescriptorLimit()
+        try expect(prepared >= min(Int(clamping: currentLimit.rlim_cur), StorageScanner.preferredDescriptorLimit),
+                   "Preparing the limit must never lower it")
+        try fm.removeItem(at: shallowRoot)
+        print("PASS descriptor-limited depth and open-file limit preparation")
+
+        try await testOtherVolumeExclusion(in: fixture)
+
         if let volume = VolumeInfo.read(at: fixture) {
             try expect(volume.totalBytes > 0 && volume.availableBytes >= 0, "Volume capacity must be real and nonnegative")
             try expect(volume.availableBytes <= volume.totalBytes, "Free capacity must not exceed total capacity")
@@ -188,6 +218,55 @@ struct StorageScannerTests {
             throw TestFailure.assertion("Could not read volume capacity for temporary fixture")
         }
         print("All scanner tests passed.")
+    }
+
+    private static func testOtherVolumeExclusion(in fixture: URL) async throws {
+        let fm = FileManager.default
+        let root = fixture.appendingPathComponent("mounts", isDirectory: true)
+        let mounted = root.appendingPathComponent("mounted", isDirectory: true)
+        let denied = root.appendingPathComponent("denied", isDirectory: true)
+        try fm.createDirectory(at: mounted, withIntermediateDirectories: true)
+        try fm.createDirectory(at: denied, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        try Data(repeating: 1, count: 4_096).write(to: root.appendingPathComponent("local.bin"))
+        try Data(repeating: 2, count: 4_096).write(to: mounted.appendingPathComponent("remote.bin"))
+
+        let live = StorageScanOperations()
+        // Report a different device for one folder, as a mount point would.
+        func operations(denyingFolder: Bool) -> StorageScanOperations {
+            StorageScanOperations(readMetadata: { descriptor, name, metadata in
+                let status = live.readMetadata(descriptor, name, &metadata)
+                if status == 0 && name == "mounted" { metadata.st_dev &+= 1 }
+                return status
+            }, openDirectory: { descriptor, name in
+                if denyingFolder && name == "denied" {
+                    errno = EACCES
+                    return -1
+                }
+                return live.openDirectory(descriptor, name)
+            })
+        }
+        let result = await StorageScanner.scan(url: root, operations: operations(denyingFolder: false)) { _ in }
+        guard let excluded = result.root.children.first(where: { $0.name == "mounted" }) else {
+            throw TestFailure.assertion("The mount point must remain visible in the tree")
+        }
+        try expect(excluded.isOtherVolume && excluded.sizeStatus == .otherVolume && excluded.allocatedSize == 0,
+                   "A mount point must be marked as another volume without counting its contents")
+        try expect(excluded.isAccessible && excluded.children.isEmpty, "Other volumes must never be traversed")
+        try expect(result.root.isAccessible && result.root.sizeStatus == .complete,
+                   "An intentional mount-point exclusion must not make ancestors partial")
+        try expect(result.issues.count == 1 && result.issues.first?.kind == .otherVolume,
+                   "The exclusion must stay visible as an informational issue")
+        try expect(!result.isIncomplete, "Excluding other volumes alone must not make the scan incomplete")
+        try expect(result.root.fileCount == 1, "Only the scanned volume's files are counted")
+
+        let mixed = await StorageScanner.scan(url: root, operations: operations(denyingFolder: true)) { _ in }
+        try expect(mixed.root.sizeStatus == .partial && mixed.isIncomplete,
+                   "A real read failure must still make ancestors partial next to an excluded volume")
+        try expect(mixed.issues.contains { $0.kind == .permissionDenied }
+                   && mixed.issues.contains { $0.kind == .otherVolume },
+                   "Read failures and mount-point exclusions must remain distinguishable")
+        print("PASS other-volume exclusion keeps ancestors complete and stays distinct from read failures")
     }
 
     private static func testIncompleteSizeStatus(in fixture: URL) async throws {

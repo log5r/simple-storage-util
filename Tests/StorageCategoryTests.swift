@@ -76,5 +76,37 @@ struct StorageCategoryTests {
         try Data("bad json".utf8).write(to: url)
         try expect(StorageCategoryCache.load(from: url) == nil, "Corrupt cache must not show invented categories")
         print("PASS category classification, no double counting, scan eligibility, stale data, bounds, and cache persistence")
+
+        // APFS clones charge shared blocks to every file, so measured totals can
+        // exceed the OS's used capacity at the very moment of the scan.
+        let cloned = entry(rootPath, 1_200, [
+            entry(rootPath + "/Users/test/movie.mov", 600),
+            entry(rootPath + "/Users/test/movie copy.mov", 600)
+        ], directory: true)
+        let clonedResult = ScanResult(root: cloned, issues: [], startedAt: date, finishedAt: date, wasCancelled: false)
+        let clonedVolume = VolumeInfo(name: "Data", totalBytes: 1_000, availableBytes: 300, volumeRootPath: rootPath)
+        guard let clonedSnapshot = StorageCategoryAnalyzer.snapshot(result: clonedResult, volume: clonedVolume) else {
+            throw NSError(domain: "StorageCategoryTests", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "Shared blocks must not disable widget categories"])
+        }
+        try expect(clonedSnapshot.matches(clonedVolume)
+                   && clonedSnapshot.amounts.reduce(0) { $0 + $1.bytes } <= clonedVolume.usedBytes,
+                   "Double-counted clones must be fitted within the used capacity")
+        try expect(clonedSnapshot.amounts == [.init(category: .media, bytes: 700)],
+                   "Fitting must keep the category and shrink it to the used capacity")
+        let proportional = StorageCategoryAnalyzer.fitting([.photos: 300, .media: 900], within: 600)
+        try expect(proportional == [.photos: 150, .media: 450], "Categories must keep their proportions")
+        let untouched: [StorageCategory: Int64] = [.photos: 100, .media: 200]
+        try expect(StorageCategoryAnalyzer.fitting(untouched, within: 300) == untouched,
+                   "Totals within the used capacity must not be rescaled")
+        let huge = StorageCategoryAnalyzer.fitting([.photos: Int64.max / 2, .media: Int64.max / 2],
+                                                   within: Int64.max / 4)
+        try expect(huge.map { $0.values.reduce(0, +) <= Int64.max / 4 } == true,
+                   "Scaling must not overflow at the largest capacities")
+        try expect(StorageCategoryAnalyzer.fitting([.photos: Int64.max, .media: 1], within: 10) == nil,
+                   "Overflowing totals must be rejected rather than scaled")
+        try expect(!clonedSnapshot.matches(VolumeInfo(name: "Data", totalBytes: 1_000, availableBytes: 400)),
+                   "A later drop in used capacity must still reject a stale snapshot")
+        print("PASS clone double counting fitted to used capacity, proportions and overflow")
     }
 }

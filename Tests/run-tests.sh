@@ -92,6 +92,7 @@ for STORAGE_TEST_SUITE in StorageStore StorageReportStore; do
     "$STORAGE_PROJECT_ROOT/SimpleStorageUtil/StorageScanner.swift" \
     "$STORAGE_PROJECT_ROOT/SimpleStorageUtil/StorageReport.swift" \
     "$STORAGE_PROJECT_ROOT/SimpleStorageUtil/CleanupPolicy.swift" \
+    "$STORAGE_PROJECT_ROOT/SimpleStorageUtil/CleanupFolderPolicy.swift" \
     "$STORAGE_PROJECT_ROOT/SimpleStorageUtil/TrashSafety.swift" \
     "$STORAGE_PROJECT_ROOT/SimpleStorageUtil/TrashExecutor.swift" \
     "$STORAGE_PROJECT_ROOT/SimpleStorageUtil/RestoreSafety.swift" \
@@ -114,6 +115,7 @@ for STORAGE_TEST_SUITE in CleanupPolicy TrashSafety TrashExecutor RestoreSafety 
     "$STORAGE_PROJECT_ROOT/Shared/VolumeInfo.swift" \
     "$STORAGE_PROJECT_ROOT/SimpleStorageUtil/StorageScanner.swift" \
     "$STORAGE_PROJECT_ROOT/SimpleStorageUtil/CleanupPolicy.swift" \
+    "$STORAGE_PROJECT_ROOT/SimpleStorageUtil/CleanupFolderPolicy.swift" \
     "$STORAGE_PROJECT_ROOT/SimpleStorageUtil/TrashSafety.swift" \
     "$STORAGE_PROJECT_ROOT/SimpleStorageUtil/TrashExecutor.swift" \
     "$STORAGE_PROJECT_ROOT/SimpleStorageUtil/RestoreSafety.swift" \

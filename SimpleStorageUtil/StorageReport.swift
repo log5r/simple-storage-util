@@ -92,7 +92,7 @@ private struct ScanRecord: Encodable {
         startedAt = result.startedAt
         finishedAt = result.finishedAt
         wasCancelled = result.wasCancelled
-        isComplete = !result.wasCancelled && result.root.isAccessible && result.issues.isEmpty
+        isComplete = !result.isIncomplete && result.root.isAccessible
         issueDetailsTruncated = result.issues.contains { $0.id == "omitted-issues" }
     }
 }
@@ -102,7 +102,7 @@ private struct SizeSemantics: Encodable {
     let allocatedBytes = "Captured st_blocks * 512. Directory values include their own allocation and measured descendants. Hard-linked non-directory allocation is counted once per scan. Do not sum directory and descendant values together."
     let logicalBytes = "Captured logical size per non-directory path, including each hard-link name. Directory values sum measured descendants and exclude directory metadata."
     let fileCount = "Measured non-directory paths, including symbolic links. Directory values count measured descendants."
-    let completeness = "A completed scan can omit unreadable, untraversed or unavailable cloud subtrees. Check scan.isComplete, entry.isAccessible and issues. Sizes describe the captured scan, not current filesystem state."
+    let completeness = "A completed scan can omit unreadable, untraversed or unavailable cloud subtrees. Mount points of other volumes are excluded with zero bytes and an otherVolume issue, without making the scan incomplete. Check scan.isComplete, entry.isAccessible and issues. Sizes describe the captured scan, not current filesystem state."
 }
 
 private struct SummaryRecord: Encodable {

@@ -58,19 +58,26 @@ private struct CleanupIndex: Sendable {
 
     static func build(files: [StorageEntry], settings: CleanupSettings, now: Date, home: URL) -> CleanupIndex {
         (try? LocalFileAccess.live.withoutMaterializing {
-            buildFromLocalMetadata(files: files, settings: settings, now: now, home: home)
+            buildFromLocalMetadata(files: files, settings: settings, now: now,
+                                   context: CleanupContext(homeDirectory: home))
         }) ?? CleanupIndex(entries: [], categories: [])
     }
 
     private static func buildFromLocalMetadata(files: [StorageEntry], settings: CleanupSettings,
-                                               now: Date, home: URL) -> CleanupIndex {
+                                               now: Date, context: CleanupContext) -> CleanupIndex {
         var entries: [StorageEntry] = []
         var categories: [CleanupCategories] = []
         for entry in files {
             if Task.isCancelled { break }
-            if let assessment = CleanupPolicy.assess(entry, settings: settings, now: now, homeDirectory: home) {
+            if var found = CleanupPolicy.assess(entry, settings: settings, now: now, context: context)?.categories {
+                // Only candidates pay for the path. Files the app would refuse to
+                // move must not crowd movable ones out of the displayed rows.
+                if TrashSafety.capturedRestriction(path: entry.path, snapshot: entry.snapshot,
+                                                   homePath: context.homePath) != nil {
+                    found.insert(.restricted)
+                }
                 entries.append(entry)
-                categories.append(assessment.categories)
+                categories.append(found)
             }
         }
         return CleanupIndex(entries: entries, categories: categories)
@@ -81,20 +88,27 @@ private struct CleanupIndex: Sendable {
 private struct CleanupMatches: Sendable {
     let visible: [StorageEntry]
     let count: Int
+    /// Matching candidates left out because the app would refuse to move them.
+    let hiddenRestrictedCount: Int
 
     static func build(entries: [StorageEntry], categories: [CleanupCategories],
-                      filter: CleanupFilter, query: String) -> CleanupMatches {
+                      filter: CleanupFilter, query: String, includesRestricted: Bool) -> CleanupMatches {
         var visible: [StorageEntry] = []
         var count = 0
+        var hidden = 0
         for (entry, category) in zip(entries, categories) {
             if Task.isCancelled { break }
             guard category.matches(filter) else { continue }
             guard query.isEmpty || entry.name.localizedCaseInsensitiveContains(query)
                 || entry.path.localizedCaseInsensitiveContains(query) else { continue }
+            if !includesRestricted && category.contains(.restricted) {
+                hidden += 1
+                continue
+            }
             count += 1
             if visible.count < StorageStore.displayedRowLimit { visible.append(entry) }
         }
-        return CleanupMatches(visible: visible, count: count)
+        return CleanupMatches(visible: visible, count: count, hiddenRestrictedCount: hidden)
     }
 }
 
@@ -107,15 +121,18 @@ private struct IndexedScan: Sendable {
     let largestFiles: [StorageEntry]
     let allFiles: [StorageEntry]
     let systemData: [StorageEntry]
+    let folderGroups: [CleanupFolderGroup]
     let widgetCategories: StorageCategorySnapshot?
 
-    static func build(_ result: ScanResult) -> IndexedScan {
+    /// `homePath` is `CleanupContext.homePath`, derived once for the whole walk.
+    static func build(_ result: ScanResult, homePath: String) -> IndexedScan {
         var files: [StorageEntry] = []
         var candidates: [StorageEntry] = []
         var pending = [result.root]
+        let homeLibraryLocations = Set(libraryLocations.map { homePath + "/Library/" + $0 } + [homePath + "/.Trash"])
         while let entry = pending.popLast() {
             if entry.isDirectory {
-                if isSystemDataLocation(entry.path) { candidates.append(entry) }
+                if isSystemDataLocation(entry.path, homeLocations: homeLibraryLocations) { candidates.append(entry) }
                 pending.append(contentsOf: entry.children.reversed())
             } else if !entry.isSymbolicLink {
                 files.append(entry)
@@ -140,6 +157,7 @@ private struct IndexedScan: Sendable {
                            largestFiles: Array(files.prefix(StorageStore.displayedRowLimit)),
                            allFiles: files,
                            systemData: distinct.sorted(by: sizeOrder),
+                           folderGroups: CleanupFolderPolicy.groups(in: result.root, homePath: homePath),
                            widgetCategories: VolumeInfo.read(at: result.root.url).flatMap {
                                StorageCategoryAnalyzer.snapshot(result: result, volume: $0)
                            })
@@ -150,13 +168,22 @@ private struct IndexedScan: Sendable {
         return lhs.id < rhs.id
     }
 
-    private static func isSystemDataLocation(_ scannedPath: String) -> Bool {
+    private static let libraryLocations = [
+        "Caches", "Logs", "Developer", "Application Support", "Containers",
+        "Group Containers", "Mail", "Messages", "Metadata", "Saved Application State"
+    ]
+
+    private static func isSystemDataLocation(_ scannedPath: String, homeLocations: Set<String>) -> Bool {
         // The scanner already normalized these paths. Re-standardizing them
         // here could access cloud directories after its protection has ended.
         var path = scannedPath
         if path.hasPrefix("/System/Volumes/Data/") {
             path.removeFirst("/System/Volumes/Data".count)
         }
+        // Home locations share the scanner's spelling of the home folder, so
+        // compare them before rewriting system aliases. Deleted files stay in
+        // ~/.Trash, using space, until the Trash is emptied.
+        if homeLocations.contains(path) { return true }
         // Foundation can standardize /private/var and /private/tmp to their aliases.
         if path == "/var" || path.hasPrefix("/var/") { path = "/private" + path }
         if path == "/tmp" || path.hasPrefix("/tmp/") { path = "/private" + path }
@@ -166,13 +193,7 @@ private struct IndexedScan: Sendable {
             "/private/var/folders", "/private/var/log", "/private/var/vm",
             "/private/var/db", "/private/var/tmp", "/private/tmp"
         ]
-        if systemLocations.contains(path) { return true }
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let libraryLocations = [
-            "Caches", "Logs", "Developer", "Application Support", "Containers",
-            "Group Containers", "Mail", "Messages", "Metadata", "Saved Application State"
-        ]
-        return libraryLocations.contains { path == home + "/Library/" + $0 }
+        return systemLocations.contains(path)
     }
 }
 
@@ -244,6 +265,27 @@ final class StorageStore: ObservableObject {
             }
         }
     }
+    /// Files the app would refuse to move are hidden by default so that they
+    /// cannot push movable candidates out of the displayed rows.
+    @Published var showsRestrictedCleanupCandidates = false {
+        didSet {
+            if oldValue != showsRestrictedCleanupCandidates {
+                clearCleanupSelection()
+                refreshVisibleCleanupEntries()
+            }
+        }
+    }
+    @Published private(set) var hiddenRestrictedCleanupCount = 0
+    @Published var cleanupScope: CleanupScope = .files {
+        didSet {
+            if oldValue != cleanupScope {
+                selectedEntryID = nil
+                clearCleanupSelection()
+            }
+        }
+    }
+    /// Recognized cache, development and backup folders, largest first.
+    @Published private(set) var cleanupFolderGroups: [CleanupFolderGroup] = []
     @Published private(set) var cleanupEntries: [StorageEntry] = []
     /// At most `displayedRowLimit` rows. `matchingCleanupCount` is the full total.
     @Published private(set) var visibleCleanupEntries: [StorageEntry] = []
@@ -271,6 +313,7 @@ final class StorageStore: ObservableObject {
     private var cleanupFilterTask: Task<CleanupMatches, Never>?
     private var cleanupID = UUID()
     private let homeDirectory: URL
+    private let cleanupContext: CleanupContext
     private let restoreJournal: RestoreJournal
     private var unsavedRestoreRecords: [UUID: RestoreRecord] = [:]
     private var restoredRecordIDs = Set<UUID>()
@@ -292,6 +335,9 @@ final class StorageStore: ObservableObject {
              try StorageReport.write(result: $0, to: $1)
          }) {
         self.homeDirectory = homeDirectory
+        self.cleanupContext = (try? LocalFileAccess.live.withoutMaterializing {
+            CleanupContext(homeDirectory: homeDirectory)
+        }) ?? CleanupContext(homeDirectory: URL(fileURLWithPath: homeDirectory.path))
         self.relocation = RelocationStore(homeDirectory: homeDirectory)
         self.recycle = recycle
         self.readVolume = readVolume
@@ -376,7 +422,8 @@ final class StorageStore: ObservableObject {
         switch route {
         case .overview: entries = currentDirectory?.children ?? []
         case .largeFiles: entries = largestFiles
-        case .cleanup: return visibleCleanupEntries
+        case .cleanup:
+            return cleanupScope == .files ? visibleCleanupEntries : visibleCleanupFolderGroups.map(\.entry)
         case .relocation: return relocation.visibleCandidates.map(\.entry)
         case .systemData: entries = systemDataEntries
         }
@@ -385,6 +432,25 @@ final class StorageStore: ObservableObject {
         return entries.filter {
             $0.name.localizedCaseInsensitiveContains(query) || $0.path.localizedCaseInsensitiveContains(query)
         }
+    }
+
+    var visibleCleanupFolderGroups: [CleanupFolderGroup] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let groups = query.isEmpty ? cleanupFolderGroups : cleanupFolderGroups.filter {
+            $0.kind.title.localizedCaseInsensitiveContains(query)
+                || $0.entry.name.localizedCaseInsensitiveContains(query)
+                || $0.entry.path.localizedCaseInsensitiveContains(query)
+        }
+        return Array(groups.prefix(Self.displayedRowLimit))
+    }
+
+    func cleanupFolderGroup(for entry: StorageEntry) -> CleanupFolderGroup? {
+        cleanupFolderGroups.first { $0.entry === entry }
+    }
+
+    /// The home folder's Trash as measured by the last scan, if it was included.
+    var trashEntry: StorageEntry? {
+        cleanupFolderGroups.first { $0.kind == .trash }?.entry
     }
 
     var hasResults: Bool { result != nil }
@@ -404,7 +470,7 @@ final class StorageStore: ObservableObject {
                                         scannedBytes: result.root.allocatedSize)
     }
     var scannedFiles: Int { result?.root.fileCount ?? progress.filesScanned }
-    var isPartial: Bool { result.map { $0.wasCancelled || !$0.issues.isEmpty } ?? false }
+    var isPartial: Bool { result?.isIncomplete ?? false }
     var canGoBack: Bool { currentDirectory?.id != result?.root.id && currentDirectory != nil }
     var systemDataBytes: Int64 { systemDataEntries.reduce(0) { $0 + $1.allocatedSize } }
     /// A denial can come from privacy controls or ordinary filesystem permissions.
@@ -452,9 +518,10 @@ final class StorageStore: ObservableObject {
                 self.progress = update
             }
         }
+        let homePath = cleanupContext.homePath
         let worker = Task.detached(priority: .userInitiated) {
             let scanned = await StorageScanner.scan(url: destination, progress: reportProgress)
-            return IndexedScan.build(scanned)
+            return IndexedScan.build(scanned, homePath: homePath)
         }
         scanTask = worker
         Task { [weak self] in
@@ -462,6 +529,7 @@ final class StorageStore: ObservableObject {
             guard let self, self.scanID == identifier else { return }
             self.largestFiles = indexed.largestFiles
             self.systemDataEntries = indexed.systemData
+            self.cleanupFolderGroups = indexed.folderGroups
             self.allFiles = indexed.allFiles
             self.result = indexed.result
             if let categories = indexed.widgetCategories, let url = StorageCategoryCache.defaultURL {
@@ -662,14 +730,16 @@ final class StorageStore: ObservableObject {
         let categories = cleanupCategories
         let filter = cleanupFilter
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let includesRestricted = showsRestrictedCleanupCandidates
         guard entries.count > Self.synchronousFilterLimit else {
-            applyCleanupMatches(CleanupMatches.build(entries: entries, categories: categories,
-                                                     filter: filter, query: query))
+            applyCleanupMatches(CleanupMatches.build(entries: entries, categories: categories, filter: filter,
+                                                     query: query, includesRestricted: includesRestricted))
             return
         }
         isEvaluatingCleanup = true
         let worker = Task.detached(priority: .userInitiated) {
-            CleanupMatches.build(entries: entries, categories: categories, filter: filter, query: query)
+            CleanupMatches.build(entries: entries, categories: categories, filter: filter,
+                                 query: query, includesRestricted: includesRestricted)
         }
         cleanupFilterTask = worker
         Task { [weak self] in
@@ -682,6 +752,7 @@ final class StorageStore: ObservableObject {
     private func applyCleanupMatches(_ matches: CleanupMatches) {
         visibleCleanupEntries = matches.visible
         matchingCleanupCount = matches.count
+        hiddenRestrictedCleanupCount = matches.hiddenRestrictedCount
         isEvaluatingCleanup = false
         cleanupFilterTask = nil
     }
@@ -693,10 +764,8 @@ final class StorageStore: ObservableObject {
     /// Built on demand: only displayed rows need the text, and the policy is deterministic.
     func cleanupAssessment(for entry: StorageEntry) -> CleanupAssessment? {
         guard let result else { return nil }
-        return try? LocalFileAccess.live.withoutMaterializing {
-            CleanupPolicy.assess(entry, settings: cleanupSettings, now: result.finishedAt,
-                                 homeDirectory: homeDirectory)
-        }
+        return CleanupPolicy.assess(entry, settings: cleanupSettings, now: result.finishedAt,
+                                    context: cleanupContext)
     }
 
     private func rebuildCleanupCandidates() {
@@ -710,6 +779,7 @@ final class StorageStore: ObservableObject {
         cleanupEntries = []
         visibleCleanupEntries = []
         matchingCleanupCount = 0
+        hiddenRestrictedCleanupCount = 0
         guard !allFiles.isEmpty else {
             isEvaluatingCleanup = false
             return
@@ -972,11 +1042,13 @@ final class StorageStore: ObservableObject {
     private func clearInventory() {
         relocation.clearInventory()
         Self.releaseInBackground((result, allFiles, largestFiles, systemDataEntries,
-                                  cleanupEntries, visibleCleanupEntries))
+                                  cleanupEntries, visibleCleanupEntries, cleanupFolderGroups))
         result = nil
         allFiles = []
         largestFiles = []
         systemDataEntries = []
+        cleanupFolderGroups = []
+        hiddenRestrictedCleanupCount = 0
         cleanupEntries = []
         cleanupCategories = []
         visibleCleanupEntries = []
