@@ -16,7 +16,7 @@ struct StorageScopeApp: App {
                 Button("フォルダを選択…") { store.chooseFolder() }
                     .keyboardShortcut("o")
                     .disabled(store.isScanning || store.isTrashing || store.isRestoring || store.isExportingReport || store.pendingTrashPlan != nil)
-                Button("再スキャン") { store.scan() }
+                Button("再スキャン") { store.requestScan() }
                     .keyboardShortcut("r")
                     .disabled(store.isScanning || store.isTrashing || store.isRestoring || store.isExportingReport || store.pendingTrashPlan != nil)
             }
@@ -42,7 +42,7 @@ struct StorageScopeApp: App {
                 .disabled(store.selectedEntry == nil)
             }
             CommandMenu("スキャン") {
-                Button("ホームフォルダをスキャン") { store.scan(url: FileManager.default.homeDirectoryForCurrentUser) }
+                Button("ホームフォルダをスキャン") { store.requestScan(url: FileManager.default.homeDirectoryForCurrentUser) }
                     .disabled(store.isScanning || store.isTrashing || store.isRestoring || store.isExportingReport || store.pendingTrashPlan != nil)
                 Button("Macのデータボリュームをスキャン") {
                     store.requestFullDiskScan()

@@ -117,7 +117,7 @@ struct ContentView: View {
                     .help("スキャンを停止（⌘.）")
                     .disabled(store.isCancelling)
             } else {
-                Button { store.scan() } label: { Label(store.result == nil ? "スキャン開始" : "再スキャン", systemImage: "arrow.clockwise") }
+                Button { store.requestScan() } label: { Label(store.result == nil ? "スキャン開始" : "再スキャン", systemImage: "arrow.clockwise") }
                     .help("スキャン（⌘R）")
                     .disabled(scanActionsDisabled)
             }
@@ -146,7 +146,7 @@ struct ContentView: View {
                 }
             }
             Section("スキャンする場所") {
-                Button { store.scan(url: FileManager.default.homeDirectoryForCurrentUser) } label: {
+                Button { store.requestScan(url: FileManager.default.homeDirectoryForCurrentUser) } label: {
                     Label("ホームフォルダ", systemImage: "house")
                 }
                 .help("自分のファイルとLibraryを解析")
@@ -341,7 +341,7 @@ struct ContentView: View {
     }
 
     private var scanHomeButton: some View {
-        Button { store.scan(url: FileManager.default.homeDirectoryForCurrentUser) } label: {
+        Button { store.requestScan(url: FileManager.default.homeDirectoryForCurrentUser) } label: {
             Label("ホームフォルダをスキャン", systemImage: "magnifyingglass")
         }
         .controlSize(.large)

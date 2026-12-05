@@ -47,6 +47,31 @@ struct FullDiskAccessTests {
         try expect(paths.contains("/Users/example/Library/Safari"), "Per-user probes must follow the given home directory")
         try expect(!paths.contains { $0.contains("/Containers/") }, "App container probes can trigger a system prompt")
         print("PASS protected path selection")
+
+        typealias Warning = FullDiskAccessScanWarning
+        try expect(Warning.shouldWarn(status: .notGranted), "A confirmed denial must warn before scanning")
+        try expect(!Warning.shouldWarn(status: .granted), "An active grant must not warn")
+        try expect(!Warning.shouldWarn(status: .unknown), "An unconfirmed status must not interrupt the scan")
+
+        var asked = 0
+        var suppressed = false
+        func resolve(_ decision: Warning.Decision, suppress: Bool) -> Warning.Decision {
+            Warning.resolve(isSuppressed: suppressed, suppress: { suppressed = true }) {
+                asked += 1
+                return Warning.Response(decision: decision, suppressFutureWarnings: suppress)
+            }
+        }
+        try expect(resolve(.cancel, suppress: true) == .cancel && asked == 1 && !suppressed,
+                   "Cancelling must not hide later warnings")
+        try expect(resolve(.openSettings, suppress: true) == .openSettings && asked == 2 && !suppressed,
+                   "Opening Settings must not hide later warnings")
+        try expect(resolve(.scanAnyway, suppress: false) == .scanAnyway && asked == 3 && !suppressed,
+                   "Scanning without the checkbox must keep warning")
+        try expect(resolve(.scanAnyway, suppress: true) == .scanAnyway && asked == 4 && suppressed,
+                   "Scanning with the checkbox must remember the choice")
+        try expect(resolve(.cancel, suppress: false) == .scanAnyway && asked == 4,
+                   "A suppressed warning must scan without asking")
+        print("PASS scan warning decision and suppression")
         print("All full disk access tests passed.")
     }
 }

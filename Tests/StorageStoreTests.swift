@@ -312,6 +312,73 @@ struct StorageStoreTests {
                        "A successful retry must replace old denial evidence without claiming global permission")
         }
         print("PASS permission preflight, typed denial evidence, one-time guide, grant status and sheet coordination")
+
+        // The warning and System Settings are injected, so no alert is shown and no settings open.
+        var warningStatus = FullDiskAccessStatus.notGranted
+        var warningDecision = FullDiskAccessScanWarning.Decision.cancel
+        var warningCount = 0
+        var openedSettings: [URL] = []
+        let warningStore = StorageStore(homeDirectory: home, checkFullDiskAccess: { warningStatus },
+                                        confirmScanWithoutFullDiskAccess: {
+                                            warningCount += 1
+                                            return warningDecision
+                                        },
+                                        openSystemSettings: { openedSettings.append($0); return true })
+        warningStore.requestScan(url: downloads)
+        try expect(warningCount == 1 && !warningStore.isScanning && !warningStore.hasResults,
+                   "Cancelling the warning must not start a scan")
+        try expect(warningStore.rootURL.path == home.path, "Cancelling the warning must keep the previous scope")
+        warningDecision = .openSettings
+        warningStore.requestScan(url: downloads)
+        try expect(warningCount == 2 && !warningStore.isScanning && !warningStore.hasResults,
+                   "Choosing Settings must not start a scan")
+        try expect(openedSettings.first?.absoluteString.contains("Privacy_AllFiles") == true
+                   && warningStore.hasOpenedAccessSettings,
+                   "Choosing Settings must open the Full Disk Access pane")
+        warningDecision = .scanAnyway
+        warningStore.requestScan(url: downloads)
+        try expect(warningCount == 3 && warningStore.isScanning, "Confirming the warning must start the scan")
+        try await waitUntilFinished(warningStore)
+        try expect(warningStore.result?.root.url.path == downloads.standardizedFileURL.path,
+                   "A confirmed scan must use the requested scope")
+        warningStatus = .granted
+        warningStore.requestScan()
+        try expect(warningCount == 3 && warningStore.fullDiskAccessStatus == .granted && warningStore.isScanning,
+                   "A grant made in Settings must be detected at scan time and skip the warning")
+        try await waitUntilFinished(warningStore)
+        warningStatus = .unknown
+        warningStore.requestScan()
+        try expect(warningCount == 3 && warningStore.isScanning, "An unconfirmed status must not warn")
+        try await waitUntilFinished(warningStore)
+        warningStatus = .notGranted
+        warningStore.scan()
+        try expect(warningCount == 3 && warningStore.isScanning,
+                   "The access guide's own scan button must not warn a second time")
+        try await waitUntilFinished(warningStore)
+        warningDecision = .cancel
+        warningStore.requestFullDiskScan()
+        warningStore.scanFullDisk()
+        try expect(warningCount == 4 && !warningStore.isScanning && warningStore.showAccessGuide
+                   && warningStore.accessGuideForFullDiskScan,
+                   "Cancelling the whole-Mac warning must keep the guide open without scanning")
+        warningDecision = .openSettings
+        warningStore.scanFullDisk()
+        try expect(warningCount == 5 && !warningStore.isScanning && warningStore.showAccessGuide,
+                   "Choosing Settings from the whole-Mac warning must keep the guide open without scanning")
+        warningDecision = .scanAnyway
+        warningStore.scanFullDisk()
+        try expect(warningCount == 6 && warningStore.isScanning && !warningStore.showAccessGuide
+                   && warningStore.rootURL.path == StorageStore.scanDestination(for: URL(fileURLWithPath: "/")).path,
+                   "Confirming the whole-Mac warning must start the whole-Mac scan")
+        warningStore.cancelScan()
+        try await waitUntilFinished(warningStore)
+        warningStatus = .granted
+        warningStore.requestFullDiskScan()
+        warningStore.scanFullDisk()
+        try expect(warningCount == 6 && warningStore.isScanning, "A granted whole-Mac scan must not warn")
+        warningStore.cancelScan()
+        try await waitUntilFinished(warningStore)
+        print("PASS full disk access warning before user-initiated and whole-Mac scans")
         // A private fixture and injected recycler exercise the real store flow
         // without ever calling Finder or touching the user's Trash.
         let cleanupHome = fixture.appendingPathComponent("cleanup-home", isDirectory: true).resolvingSymlinksInPath()

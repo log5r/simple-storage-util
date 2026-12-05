@@ -40,7 +40,7 @@ struct RelocationView: View {
                     } description: {
                         Text("ホームフォルダや、移動したいファイルのあるフォルダを解析すると候補を表示します。")
                     } actions: {
-                        Button("現在の対象を解析") { store.scan() }
+                        Button("現在の対象を解析") { store.requestScan() }
                             .disabled(store.isTrashing || store.isRestoring || store.pendingTrashPlan != nil)
                     }
                 }

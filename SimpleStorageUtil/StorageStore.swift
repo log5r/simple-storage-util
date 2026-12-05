@@ -323,6 +323,8 @@ final class StorageStore: ObservableObject {
     private var scanID = UUID()
     private var hasAutomaticallyPresentedAccessGuide = false
     private let checkFullDiskAccess: () -> FullDiskAccessStatus
+    private let confirmScanWithoutFullDiskAccess: @MainActor () -> FullDiskAccessScanWarning.Decision
+    private let openSystemSettings: (URL) -> Bool
     private let readVolume: (URL) -> VolumeInfo?
     private let writeReport: @Sendable (ScanResult, URL) throws -> Void
 
@@ -330,6 +332,10 @@ final class StorageStore: ObservableObject {
          recycle: (@MainActor (URL) async -> TrashRecycleResult)? = nil,
          restoreJournalURL: URL? = nil,
          checkFullDiskAccess: (() -> FullDiskAccessStatus)? = nil,
+         confirmScanWithoutFullDiskAccess: @escaping @MainActor () -> FullDiskAccessScanWarning.Decision = {
+             FullDiskAccessScanWarning.confirm()
+         },
+         openSystemSettings: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
          readVolume: @escaping (URL) -> VolumeInfo? = { VolumeInfo.read(at: $0) },
          writeReport: @escaping @Sendable (ScanResult, URL) throws -> Void = {
              try StorageReport.write(result: $0, to: $1)
@@ -343,6 +349,8 @@ final class StorageStore: ObservableObject {
         self.readVolume = readVolume
         self.writeReport = writeReport
         self.checkFullDiskAccess = checkFullDiskAccess ?? { FullDiskAccessProbe.check(homeDirectory: homeDirectory) }
+        self.confirmScanWithoutFullDiskAccess = confirmScanWithoutFullDiskAccess
+        self.openSystemSettings = openSystemSettings
         self.restoreJournal = RestoreJournal(url: restoreJournalURL ?? homeDirectory
             .appendingPathComponent("Library/Application Support", isDirectory: true)
             .appendingPathComponent(Bundle.main.bundleIdentifier ?? "dev.log5.StorageScope", isDirectory: true)
@@ -483,8 +491,37 @@ final class StorageStore: ObservableObject {
         fullDiskAccessStatus = checkFullDiskAccess()
     }
 
+    private var canStartScan: Bool {
+        !isTrashing && !isRestoring && !isExportingReport && pendingTrashPlan == nil
+    }
+
+    /// The entry point for scans the user starts. Without Full Disk Access a scan
+    /// silently omits protected locations, so the user is warned before it starts.
+    /// The access guide's rescan button calls `scan` directly because the guide
+    /// already shows the status; its whole-Mac scan still warns in `scanFullDisk`.
+    func requestScan(url: URL? = nil) {
+        guard canStartScan, confirmScanAccess() else { return }
+        scan(url: url)
+    }
+
+    /// Returns whether the scan may start. Choosing Settings or Cancel stops it.
+    private func confirmScanAccess() -> Bool {
+        // The grant can change in System Settings at any time, so check it now.
+        refreshFullDiskAccessStatus()
+        guard FullDiskAccessScanWarning.shouldWarn(status: fullDiskAccessStatus) else { return true }
+        switch confirmScanWithoutFullDiskAccess() {
+        case .scanAnyway:
+            return true
+        case .openSettings:
+            openFullDiskAccess()
+            return false
+        case .cancel:
+            return false
+        }
+    }
+
     func scan(url: URL? = nil) {
-        guard !isTrashing, !isRestoring, !isExportingReport, pendingTrashPlan == nil else { return }
+        guard canStartScan else { return }
         exportedReportURL = nil
         scanTask?.cancel()
         cleanupTask?.cancel()
@@ -628,7 +665,8 @@ final class StorageStore: ObservableObject {
     }
 
     func requestFolderAccess(for proposedURL: URL? = nil) {
-        guard !isTrashing, !isRestoring, !isExportingReport, pendingTrashPlan == nil else { return }
+        guard canStartScan else { return }
+        let startedFromAccessGuide = showAccessGuide
         let panel = NSOpenPanel()
         panel.title = "フォルダへのアクセスを許可"
         panel.prompt = "選択して分析"
@@ -647,7 +685,11 @@ final class StorageStore: ObservableObject {
             showAccessGuide = false
             accessGuideForFullDiskScan = false
             route = .overview
-            scan(url: url)
+            if startedFromAccessGuide {
+                scan(url: url)
+            } else {
+                requestScan(url: url)
+            }
         }
     }
 
@@ -662,7 +704,10 @@ final class StorageStore: ObservableObject {
         showAccessGuide = true
     }
 
+    /// Most protected data lives outside the home folder, so the whole-Mac scan
+    /// warns too. The guide stays open when the user does not continue.
     func scanFullDisk() {
+        guard canStartScan, confirmScanAccess() else { return }
         showAccessGuide = false
         accessGuideForFullDiskScan = false
         route = .overview
@@ -711,7 +756,7 @@ final class StorageStore: ObservableObject {
             "x-apple.systempreferences:"
         ]
         for destination in destinations {
-            if let url = URL(string: destination), NSWorkspace.shared.open(url) {
+            if let url = URL(string: destination), openSystemSettings(url) {
                 hasOpenedAccessSettings = true
                 errorMessage = nil
                 return
