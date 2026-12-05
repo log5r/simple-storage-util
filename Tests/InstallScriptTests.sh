@@ -96,6 +96,14 @@ run_case single 1 'macOSアプリを1つに特定できません。' \
   --scheme MainApp --app-target MissingApp
 printf 'PASS installer honors explicit scheme, app target, and configuration\n'
 
+run_case single 73 'ビルド: MainApp / Release'
+grep -q 'ENABLE_HARDENED_RUNTIME=NO' "$STORAGE_INSTALL_TEST_ROOT/calls"
+run_case single 73 'ビルド: MainApp / Release' --project-signing
+if grep -q 'ENABLE_HARDENED_RUNTIME=' "$STORAGE_INSTALL_TEST_ROOT/calls"; then
+  printf 'FAIL project signing should preserve the project runtime setting\n' >&2; exit 1
+fi
+printf 'PASS installer overrides hardened runtime only for ad hoc signing\n'
+
 /usr/bin/osascript -l JavaScript "$STORAGE_PROJECT_ROOT/Tests/InstallTerminationTests.js" \
   "$STORAGE_PROJECT_ROOT/install.sh"
 
