@@ -21,6 +21,66 @@ private func waitUntilFinished(_ store: StorageStore) async throws {
 
 @MainActor private var cleanupStoreScanProbe: (() -> Void)?
 
+@MainActor
+private func testRestrictedCandidatesAndFolderGroups(in fixture: URL) async throws {
+    let fm = FileManager.default
+    let home = fixture.appendingPathComponent("groups-home", isDirectory: true).resolvingSymlinksInPath()
+    let paths = [
+        "Downloads/movable.bin", "Library/Application Support/Tool/state.bin",
+        "Library/Caches/com.example.tool/blob.bin", ".Trash/old.bin",
+        "Projects/web/package.json", "Projects/web/node_modules/dep/index.js"
+    ]
+    for path in paths {
+        let url = home.appendingPathComponent(path)
+        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(repeating: 7, count: 8_192).write(to: url)
+    }
+    let store = StorageStore(homeDirectory: home, restoreJournalURL: fixture.appendingPathComponent("groups-history.json"),
+                             checkFullDiskAccess: { .granted })
+    store.cleanupSettings.minimumBytes = 1
+    store.scan(url: home)
+    try await waitUntilFinished(store)
+    let visibleNames = Set(store.visibleCleanupEntries.map(\.name))
+    try expect(visibleNames.contains("movable.bin") && !visibleNames.contains("state.bin"),
+               "Files the app cannot move must be hidden by default")
+    try expect(store.hiddenRestrictedCleanupCount >= 1 && store.matchingCleanupCount == store.visibleCleanupEntries.count,
+               "Hidden candidates must be counted separately from the shown total")
+    try expect(store.visibleCleanupEntries.allSatisfy { store.cleanupDisplayRestriction($0) == nil
+                                                        || $0.name != "state.bin" },
+               "Shown candidates must not include the protected Application Support file")
+    let shownByDefault = Set(store.visibleCleanupEntries.map(\.id))
+    store.showsRestrictedCleanupCandidates = true
+    try await waitUntilFinished(store)
+    try expect(store.visibleCleanupEntries.contains { $0.name == "state.bin" } && store.hiddenRestrictedCleanupCount == 0,
+               "Restricted candidates must remain available on request")
+    for entry in store.visibleCleanupEntries where store.trashRestriction(entry) == nil {
+        try expect(shownByDefault.contains(entry.id),
+                   "The captured pre-check must never hide a file the live check allows: \(entry.path)")
+    }
+    try expect(store.cleanupDisplayRestriction(store.visibleCleanupEntries.first { $0.name == "state.bin" }!) != nil,
+               "Shown restricted candidates must still explain why they cannot be moved")
+    store.showsRestrictedCleanupCandidates = false
+    try await waitUntilFinished(store)
+
+    let kinds = Dictionary(store.cleanupFolderGroups.map { ($0.entry.name, $0.kind) }, uniquingKeysWith: { first, _ in first })
+    try expect(kinds["com.example.tool"] == .appCache && kinds["node_modules"] == .projectDependencies
+               && kinds[".Trash"] == .trash, "Store must expose recognized folder groups from the scan")
+    try expect(store.trashEntry?.allocatedSize ?? 0 > 0, "The Trash size must be available for the summary")
+    try expect(store.systemDataEntries.contains { $0.name == ".Trash" },
+               "The Trash must appear in the system data breakdown")
+    store.route = .cleanup
+    store.cleanupScope = .folders
+    try expect(Set(store.visibleEntries.map(\.name)) == Set(store.cleanupFolderGroups.map(\.entry.name)),
+               "The folder scope must list the recognized folders")
+    store.searchText = "node_modules"
+    try expect(store.visibleCleanupFolderGroups.map(\.entry.name) == ["node_modules"], "Folder groups must follow search")
+    store.searchText = ""
+    if let group = store.cleanupFolderGroups.first {
+        try expect(store.cleanupFolderGroup(for: group.entry)?.kind == group.kind, "Inspector lookup must find the group")
+    }
+    print("PASS restricted candidates hidden by default, folder groups, and the Trash in summaries")
+}
+
 @main
 struct StorageStoreTests {
     @MainActor static func main() async throws {
@@ -511,6 +571,7 @@ struct StorageStoreTests {
         try expect(manyStore.cleanupEntries.isEmpty && manyStore.result?.root.url.path == nested.path,
                    "An older assessment must not restore candidates from a previous scan")
         print("PASS complete candidate inventory and stale background assessment cancellation")
+        try await testRestrictedCandidatesAndFolderGroups(in: fixture)
         print("All store tests passed. No files were moved to Trash.")
     }
 }

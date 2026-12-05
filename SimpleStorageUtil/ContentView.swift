@@ -267,7 +267,25 @@ struct ContentView: View {
                     .accessibilityValue("\(spaceString(volume.totalBytes))のうち\(spaceString(used))を使用中")
                     LabeledContent("使用中", value: spaceString(used))
                     LabeledContent("空き容量", value: spaceString(volume.availableBytes))
+                    if let purgeable = volume.purgeableBytes,
+                       let important = volume.importantUsageAvailableBytes {
+                        LabeledContent("パージ可能領域（概算）", value: "約 \(spaceString(purgeable))")
+                        LabeledContent("利用可能（パージ可能領域を含む）", value: spaceString(important))
+                        Text("Finderや「システム設定」は、必要に応じてmacOSが解放するキャッシュやスナップショットなどを含めた容量を表示します。パージ可能領域はmacOSの見積もりで、すぐに空くとは限りません。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     LabeledContent("総容量", value: spaceString(volume.totalBytes))
+                    if let trash = store.trashEntry {
+                        LabeledContent("ゴミ箱") {
+                            HStack(spacing: 8) {
+                                Text(trash.allocatedSizeText).monospacedDigit().help(trash.sizeHelp)
+                                Button("ゴミ箱を開く") { store.openTrash() }
+                                    .buttonStyle(.link)
+                            }
+                        }
+                        Text("ゴミ箱の項目は空にするまで容量を使います。APFSのローカルスナップショットがある場合も、削除してすぐには空き容量が増えないことがあります。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     if let unaccounted = store.unaccountedVolumeBytes {
                         Divider()
                         LabeledContent("未集計・システム等（概算）", value: "約 \(spaceString(unaccounted))")
@@ -332,7 +350,10 @@ struct ContentView: View {
     private var partialNotice: some View {
         GroupBox {
             HStack(alignment: .top, spacing: 12) {
-                Label(store.result?.wasCancelled == true ? "中断するまでに読み取れた範囲の結果です。" : "省略した項目があります。集計は読み取れた範囲の結果です。", systemImage: "info.circle")
+                Label(store.result?.wasCancelled == true ? "中断するまでに読み取れた範囲の結果です。"
+                      : store.isPartial ? "省略した項目があります。集計は読み取れた範囲の結果です。"
+                      : "別のボリューム（マウントポイント）は集計から除外しました。このボリュームは最後まで解析しています。",
+                      systemImage: "info.circle")
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 0)
                 Button("詳細…") { store.showIssues = true }.buttonStyle(.bordered)
@@ -431,6 +452,11 @@ struct ContentView: View {
                     ForEach(assessment.cautions, id: \.self) { caution in
                         Label(caution, systemImage: "info.circle").foregroundStyle(.secondary)
                     }
+                }
+            } else if store.route == .cleanup, let group = store.cleanupFolderGroup(for: entry) {
+                Section("整理の目安") {
+                    Label(group.kind.title, systemImage: group.kind.symbol)
+                    Text(group.kind.guidance).foregroundStyle(.secondary)
                 }
             } else if store.route != .relocation, let assessment = store.cleanupAssessment(for: entry) {
                 Section("整理候補の理由") {
@@ -585,6 +611,10 @@ private struct EntryTable: View {
                         Image(systemName: "icloud").foregroundStyle(.secondary)
                             .help("未ダウンロード。取得せずに集計します。")
                             .accessibilityLabel("未ダウンロード")
+                    } else if entry.isOtherVolume {
+                        Image(systemName: "externaldrive").foregroundStyle(.secondary)
+                            .help(entry.sizeHelp)
+                            .accessibilityLabel("別のボリューム")
                     } else if !entry.isAccessible {
                         Image(systemName: "info.circle").foregroundStyle(.secondary)
                             .help(entry.sizeHelp)
@@ -601,7 +631,8 @@ private struct EntryTable: View {
             }.width(min: 170, ideal: 280)
             TableColumn("ディスク上 ↓") { entry in
                 VStack(alignment: .trailing, spacing: 3) {
-                    Text(entry.sizeStatus == .unknown ? "サイズ不明" : spaceString(entry.allocatedSize))
+                    Text(entry.sizeStatus == .unknown ? "サイズ不明"
+                         : entry.isOtherVolume ? "別のボリューム" : spaceString(entry.allocatedSize))
                         .monospacedDigit()
                     if entry.sizeStatus == .partial {
                         Text("未集計あり").font(.caption).foregroundStyle(.secondary)

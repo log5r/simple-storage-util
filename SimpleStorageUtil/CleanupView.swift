@@ -9,66 +9,182 @@ struct CleanupView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            GroupBox("候補を探す基準") {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 16) {
-                        Picker("長期間利用の記録がない", selection: $store.cleanupSettings.unusedDays) {
-                            Text("90日以上").tag(90)
-                            Text("180日以上").tag(180)
-                            Text("365日以上").tag(365)
-                        }
-                        Picker("大きいファイル", selection: $store.cleanupSettings.minimumBytes) {
-                            Text("100 MiB以上").tag(Int64(104_857_600))
-                            Text("1 GiB以上").tag(Int64(1_073_741_824))
-                            Text("5 GiB以上").tag(Int64(5_368_709_120))
-                        }
-                    }
-                    Picker("候補の種類", selection: $store.cleanupFilter) {
-                        ForEach(CleanupFilter.allCases) { filter in
-                            Text(filter.title).tag(filter)
-                        }
-                    }
-                    Text("アクセス・更新・作成がすべて指定日数より前のファイルを、古い候補として表示します。日時が不明なものは古いと判定しません。サイズの条件は独立して適用します。")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Text("条件・検索・画面を変えるとチェックは解除されます。保護された項目はFinderで確認してください。")
-                        .font(.caption).foregroundStyle(.secondary)
+            Picker("表示する単位", selection: $store.cleanupScope) {
+                ForEach(CleanupScope.allCases) { scope in
+                    Text(scope.title).tag(scope)
                 }
-                .padding(6)
             }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(maxWidth: 320)
             .disabled(isBusy)
 
-            HStack {
-                Text("\(store.matchingCleanupCount.formatted()) 件の候補").font(.headline)
-                Spacer()
-                Text("チェック済み \(store.selectedCleanupIDs.count.formatted()) 件 · \(spaceString(store.selectedCleanupBytes))")
-                    .monospacedDigit()
+            switch store.cleanupScope {
+            case .files: filesContent
+            case .folders: CleanupFolderGroupsView(store: store)
             }
-            if store.matchingCleanupCount > store.visibleCleanupEntries.count {
-                Text("サイズの大きい順に \(store.visibleCleanupEntries.count.formatted()) 件を表示しています。ほかの候補は検索や候補の種類で絞り込むと確認できます。")
+        }
+    }
+
+    @ViewBuilder
+    private var filesContent: some View {
+        GroupBox("候補を探す基準") {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 16) {
+                    Picker("長期間利用の記録がない", selection: $store.cleanupSettings.unusedDays) {
+                        Text("90日以上").tag(90)
+                        Text("180日以上").tag(180)
+                        Text("365日以上").tag(365)
+                    }
+                    Picker("大きいファイル", selection: $store.cleanupSettings.minimumBytes) {
+                        Text("100 MB以上").tag(Int64(100_000_000))
+                        Text("1 GB以上").tag(Int64(1_000_000_000))
+                        Text("5 GB以上").tag(Int64(5_000_000_000))
+                    }
+                }
+                HStack(spacing: 16) {
+                    Picker("配布物・キャッシュ・ログ", selection: $store.cleanupSettings.shortLivedDays) {
+                        Text("14日以上").tag(14)
+                        Text("30日以上").tag(30)
+                        Text("90日以上").tag(90)
+                    }
+                    .help("Downloads内のアーカイブ・インストーラと、ユーザーLibrary内のキャッシュ・ログに使う期間です。")
+                    Toggle("最終アクセス日時も判定に使う", isOn: $store.cleanupSettings.usesAccessDate)
+                        .toggleStyle(.checkbox)
+                        .help("Spotlightやバックアップでもアクセス日時が更新されることがあります。オフにすると更新日時と作成日時だけで判定します。")
+                }
+                Picker("候補の種類", selection: $store.cleanupFilter) {
+                    ForEach(CleanupFilter.allCases) { filter in
+                        Text(filter.title).tag(filter)
+                    }
+                }
+                Toggle("アプリから移動できない候補も表示", isOn: $store.showsRestrictedCleanupCandidates)
+                    .toggleStyle(.checkbox)
+                Text(store.cleanupSettings.usesAccessDate
+                     ? "アクセス・更新・作成がすべて指定日数より前のファイルを、古い候補として表示します。日時が不明なものは古いと判定しません。サイズの条件は独立して適用します。"
+                     : "更新・作成がすべて指定日数より前のファイルを、古い候補として表示します。日時が不明なものは古いと判定しません。サイズの条件は独立して適用します。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Text("条件・検索・画面を変えるとチェックは解除されます。保護された項目はFinderで確認してください。")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if store.isEvaluatingCleanup {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("整理候補を確認しています…").foregroundStyle(.secondary)
-                }
-            }
+            .padding(6)
+        }
+        .disabled(isBusy)
 
-            CleanupTable(store: store).frame(height: 440)
-
-            HStack(spacing: 12) {
-                Button("チェックを解除") { store.clearCleanupSelection() }
-                    .disabled(store.selectedCleanupIDs.isEmpty || isBusy)
-                Spacer()
-                Button { store.prepareCleanupTrash() } label: {
-                    Label("チェックしたファイルを確認…", systemImage: "trash")
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(store.selectedCleanupIDs.isEmpty || isBusy)
-            }
-            Text("ファイルの内容を確認してからチェックしてください。キャッシュ・ログを整理する際は関連するアプリを終了してください。表示容量は解放できる容量の保証ではありません。")
+        HStack {
+            Text("\(store.matchingCleanupCount.formatted()) 件の候補").font(.headline)
+            Spacer()
+            Text("チェック済み \(store.selectedCleanupIDs.count.formatted()) 件 · \(spaceString(store.selectedCleanupBytes))")
+                .monospacedDigit()
+        }
+        if store.hiddenRestrictedCleanupCount > 0 {
+            Text("アプリやパッケージの内部、保護された場所など、アプリから移動できない \(store.hiddenRestrictedCleanupCount.formatted()) 件を非表示にしています。")
                 .font(.caption).foregroundStyle(.secondary)
         }
+        if store.matchingCleanupCount > store.visibleCleanupEntries.count {
+            Text("サイズの大きい順に \(store.visibleCleanupEntries.count.formatted()) 件を表示しています。ほかの候補は検索や候補の種類で絞り込むと確認できます。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        if store.isEvaluatingCleanup {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("整理候補を確認しています…").foregroundStyle(.secondary)
+            }
+        }
+
+        CleanupTable(store: store).frame(height: 440)
+
+        HStack(spacing: 12) {
+            Button("チェックを解除") { store.clearCleanupSelection() }
+                .disabled(store.selectedCleanupIDs.isEmpty || isBusy)
+            Spacer()
+            Button { store.prepareCleanupTrash() } label: {
+                Label("チェックしたファイルを確認…", systemImage: "trash")
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(store.selectedCleanupIDs.isEmpty || isBusy)
+        }
+        Text("ファイルの内容を確認してからチェックしてください。キャッシュ・ログを整理する際は関連するアプリを終了してください。表示容量は解放できる容量の保証ではありません。")
+            .font(.caption).foregroundStyle(.secondary)
+    }
+}
+
+/// Recognized folders, shown with guidance. Nothing here moves files: folders
+/// stay outside in-app cleanup, so the action is to open them in Finder.
+private struct CleanupFolderGroupsView: View {
+    @ObservedObject var store: StorageStore
+
+    var body: some View {
+        let groups = store.visibleCleanupFolderGroups
+        VStack(alignment: .leading, spacing: 14) {
+            Text("キャッシュ、開発データ、バックアップなど、小さなファイルが集まりやすいフォルダをまとめて表示します。フォルダはアプリから移動しません。関連するアプリやツールの機能、またはFinderで整理してください。")
+                .font(.callout).foregroundStyle(.secondary)
+            HStack {
+                Text("\(groups.count.formatted()) 件のフォルダ").font(.headline)
+                Spacer()
+                Text("合計 \(spaceString(groups.reduce(0) { $0 + $1.entry.allocatedSize }))").monospacedDigit()
+            }
+            Table(groups, selection: $store.selectedEntryID) {
+                TableColumn("種類") { group in
+                    Label(group.kind.title, systemImage: group.kind.symbol).lineLimit(2)
+                }.width(min: 120, ideal: 150)
+                TableColumn("フォルダ") { group in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(group.entry.name).lineLimit(1)
+                        Text(group.entry.url.path).font(.caption).foregroundStyle(.secondary)
+                            .lineLimit(2).truncationMode(.middle)
+                    }
+                    .padding(.vertical, 5)
+                    .help(group.entry.url.path)
+                }.width(min: 150, ideal: 210)
+                TableColumn("整理の目安") { group in
+                    Text(group.kind.guidance).font(.caption).lineLimit(4)
+                        .help(group.kind.guidance)
+                }.width(min: 150, ideal: 220)
+                TableColumn("ディスク上 ↓") { group in
+                    Text(group.entry.allocatedSizeText).monospacedDigit()
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .help(group.entry.sizeHelp)
+                }.width(min: 70, ideal: 90, max: 140)
+            }
+            .contextMenu(forSelectionType: String.self) { ids in
+                if let id = ids.first, let group = groups.first(where: { $0.id == id }) {
+                    Button("Finderで表示") { store.reveal(group.entry) }
+                    Button("このフォルダを調べる") { store.navigate(to: group.entry) }
+                    Button("パスをコピー") { store.copyPath(group.entry) }
+                }
+            } primaryAction: { ids in
+                if let id = ids.first, let group = groups.first(where: { $0.id == id }) {
+                    store.reveal(group.entry)
+                }
+            }
+            .frame(height: 440)
+            .overlay {
+                if groups.isEmpty {
+                    ContentUnavailableView("該当するフォルダはありません", systemImage: "checkmark.circle",
+                                           description: Text("ホームフォルダを含む範囲をスキャンすると、キャッシュや開発データのフォルダを確認できます。"))
+                        .allowsHitTesting(false)
+                }
+            }
+            HStack {
+                Text("ダブルクリックでFinderに表示します。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    if let group = selectedGroup(in: groups) { store.reveal(group.entry) }
+                } label: {
+                    Label("Finderで表示", systemImage: "arrow.up.forward.square")
+                }
+                .disabled(selectedGroup(in: groups) == nil)
+            }
+            Text("表示容量は解析時点の値で、整理して空く容量の保証ではありません。ゴミ箱に移動した項目は、ゴミ箱を空にするまで容量を使います。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func selectedGroup(in groups: [CleanupFolderGroup]) -> CleanupFolderGroup? {
+        guard let id = store.selectedEntryID else { return nil }
+        return groups.first { $0.id == id }
     }
 }
 

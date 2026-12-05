@@ -14,6 +14,7 @@ extension StorageEntry {
         case .complete: return spaceString(bytes)
         case .partial: return "確認済み \(spaceString(bytes))・未集計あり"
         case .unknown: return "サイズ不明"
+        case .otherVolume: return "別のボリューム"
         }
     }
 
@@ -22,6 +23,7 @@ extension StorageEntry {
         case .complete: return fileCount.formatted()
         case .partial: return "確認済み \(fileCount.formatted())・未集計あり"
         case .unknown: return "不明"
+        case .otherVolume: return "集計対象外"
         }
     }
 
@@ -30,6 +32,7 @@ extension StorageEntry {
         case .complete: return "読み取れた項目のディスク上のサイズです。"
         case .partial: return "読み取れた範囲のサイズです。読み取れなかった部分の容量は含まれていません。"
         case .unknown: return "内容を読み取れないため、サイズを確認できません。0 Bを意味するものではありません。"
+        case .otherVolume: return "別のボリュームのマウントポイントのため、このスキャンの集計から除外しました。個別に選択すると解析できます。"
         }
     }
 }

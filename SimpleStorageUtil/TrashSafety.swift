@@ -155,6 +155,48 @@ enum TrashSafety {
         return nil
     }
 
+    /// A pre-check from the scan's captured path and metadata only: it never
+    /// touches the filesystem, so it can run over every cleanup candidate.
+    /// Each rule mirrors one in `pathRestrictionFromLocalMetadata`, so an item
+    /// rejected here would also be rejected live. Passing proves nothing: the
+    /// live checks still run before selection and before every move.
+    /// `homePath` uses the spelling of `CleanupContext.homePath`.
+    static func capturedRestriction(path scannedPath: String, snapshot: FileSnapshot?, homePath: String) -> String? {
+        let path = CleanupPolicy.classificationPath(scannedPath)
+        guard let root = allowedRoots.first(where: { path.hasPrefix(homePath + "/" + $0 + "/") }) else {
+            return "保護された場所です。内容を確認するにはFinderで表示してください。"
+        }
+        guard let snapshot, snapshot.isRegularFile else {
+            return "通常ファイルだけを移動できます。フォルダやリンクはFinderで確認してください。"
+        }
+        guard snapshot.linkCount == 1 else {
+            return "ハードリンクはほかの場所と同じデータを参照するため、Finderで確認してください。"
+        }
+        guard !snapshot.isLocked else {
+            return "ロックされたファイルは移動できません。Finderで確認してください。"
+        }
+        guard !snapshot.isSystemManaged else {
+            return "macOSやクラウドが管理するファイルはFinderで確認してください。"
+        }
+        let components = path.dropFirst(homePath.count + root.count + 2).split(separator: "/")
+        if let name = components.last, isDatabase(String(name)) {
+            return "データベースとその補助ファイルはFinderで確認してください。"
+        }
+        for component in components {
+            let name = component.lowercased()
+            if managedDirectoryNames.contains(name) {
+                return "バージョン管理や認証鍵の内部データはFinderで確認してください。"
+            }
+            if name.hasSuffix(".icloud") {
+                return "クラウドの項目はほかのデバイスにも影響するため、Finderで整理してください。"
+            }
+            if protectedPackageExtensions.contains((name as NSString).pathExtension) {
+                return "アプリや書類パッケージの内部はFinderで確認してください。"
+            }
+        }
+        return nil
+    }
+
     static func restriction(_ entry: StorageEntry, scanRoot: URL?,
                             homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) -> String? {
         do {

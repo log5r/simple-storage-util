@@ -92,6 +92,31 @@ struct VolumeInfoTests {
                    "Failed reads must remain unavailable instead of inventing free space")
         print("PASS startup volume selection, fallback, and read failures")
 
+        let purgeable = VolumeInfo(name: "Purgeable", totalBytes: 1_000, availableBytes: 200,
+                                   importantUsageAvailableBytes: 450)
+        try expect(purgeable.purgeableBytes == 250 && purgeable.importantUsageAvailableBytes == 450,
+                   "Purgeable space is the important-usage capacity beyond plain free space")
+        try expect(purgeable.availableBytes == 200 && purgeable.usedBytes == 800,
+                   "Purgeable estimates must not change measured free or used capacity")
+        try expect(VolumeInfo(name: "None", totalBytes: 1_000, availableBytes: 200).purgeableBytes == nil,
+                   "A missing OS estimate must not invent purgeable space")
+        try expect(VolumeInfo(name: "Equal", totalBytes: 1_000, availableBytes: 200,
+                              importantUsageAvailableBytes: 200).purgeableBytes == nil,
+                   "No difference means nothing purgeable to report")
+        try expect(VolumeInfo(name: "Lower", totalBytes: 1_000, availableBytes: 200,
+                              importantUsageAvailableBytes: 100).purgeableBytes == nil,
+                   "A lower important-usage estimate must not produce negative purgeable space")
+        for invalid in [Int64.min, -1, 1_001, Int64.max] {
+            let volume = VolumeInfo(name: "Invalid", totalBytes: 1_000, availableBytes: 200,
+                                    importantUsageAvailableBytes: invalid)
+            try expect(volume.importantUsageAvailableBytes == nil && volume.purgeableBytes == nil,
+                       "Estimates outside the volume's capacity must be discarded")
+        }
+        try expect(VolumeInfo(name: "Invalid total", totalBytes: 0, availableBytes: 0,
+                              importantUsageAvailableBytes: 0).importantUsageAvailableBytes == nil,
+                   "A volume without valid capacity must not report an important-usage estimate")
+        print("PASS purgeable space estimates and bounds")
+
         let fixture = FileManager.default.temporaryDirectory
             .appendingPathComponent("VolumeInfoTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: true)
@@ -107,6 +132,11 @@ struct VolumeInfoTests {
         try expect(!actual.name.isEmpty, "A real volume must have a display name")
         try expect(actual.volumeRootPath?.hasPrefix("/") == true,
                    "A local volume must capture its root from OS metadata")
+        if let important = actual.importantUsageAvailableBytes {
+            try expect(important >= 0 && important <= actual.totalBytes,
+                       "A real important-usage capacity must fit within the volume")
+        }
+        try expect((actual.purgeableBytes ?? 0) >= 0, "Real purgeable space must never be negative")
         try expect(actual.unaccountedBytes(scannedPath: fixture.path, scannedBytes: 0) == nil,
                    "An actual temporary folder must not be mistaken for the volume root")
         try expect(VolumeInfo.read(at: fixture.appendingPathComponent("missing")) == nil,
