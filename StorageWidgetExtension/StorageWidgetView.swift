@@ -1,5 +1,6 @@
 import SwiftUI
 import WidgetKit
+import Charts
 
 struct StorageWidgetView: View {
     @Environment(\.widgetFamily) private var family
@@ -42,7 +43,7 @@ struct StorageWidgetContent: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Text(Self.bytes(volume.availableBytes))
-                .font(family == .systemSmall ? .title2 : .largeTitle)
+                .font(family == .systemLarge ? .largeTitle : .title2)
                 .fontWeight(.semibold)
                 .monospacedDigit()
                 .lineLimit(1)
@@ -51,15 +52,63 @@ struct StorageWidgetContent: View {
         .accessibilityElement(children: .combine)
     }
 
-    private func capacityGauge(_ volume: VolumeInfo) -> some View {
-        Gauge(value: volume.availableFraction) {
-            EmptyView()
+    private func segments(_ volume: VolumeInfo) -> [StorageCategoryAmount] {
+        StorageCategorySnapshot.segments(volume: volume, snapshot: entry.categories)
+    }
+
+    private func capacityChart(_ volume: VolumeInfo) -> some View {
+        Chart(segments(volume), id: \.category) { segment in
+            BarMark(x: .value("容量", segment.bytes), y: .value("ディスク", "容量"),
+                    height: .ratio(1))
+                .foregroundStyle(segment.category.color)
+                .accessibilityLabel(segment.category.title)
+                .accessibilityValue(Self.bytes(segment.bytes))
         }
-        // On macOS the capacity styles wrap a native view that WidgetKit cannot
-        // archive. This standard SwiftUI style renders directly in the widget.
-        .gaugeStyle(.accessoryLinear)
-        .accessibilityLabel("空き容量の割合")
-        .accessibilityValue(volume.availableFraction.formatted(.percent.precision(.fractionLength(0))))
+        .chartXScale(domain: 0...max(1, volume.totalBytes))
+        .chartXAxis(.hidden)
+        .chartYAxis(.hidden)
+        .chartLegend(.hidden)
+        .frame(height: 12)
+        .clipShape(RoundedRectangle(cornerRadius: 3))
+        .accessibilityLabel("ストレージの内訳")
+    }
+
+    private func categoryLegend(_ volume: VolumeInfo) -> some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), alignment: .leading),
+                                count: family == .systemLarge ? 2 : 3),
+                  alignment: .leading, spacing: 3) {
+            ForEach(segments(volume).filter { $0.category != .free }, id: \.category) { segment in
+                HStack(spacing: 3) {
+                    Circle().fill(segment.category.color).frame(width: 5, height: 5)
+                    Text(segment.category.title).lineLimit(1)
+                    if family == .systemLarge {
+                        Spacer(minLength: 0)
+                        Text(Self.bytes(segment.bytes)).foregroundStyle(.secondary)
+                    }
+                }
+                .font(.caption2)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(segment.category.title) \(Self.bytes(segment.bytes))")
+            }
+        }
+    }
+
+    private var categoryStatus: some View {
+        Group {
+            if let categories = entry.categories {
+                if family == .systemSmall {
+                    Text("内訳 \(categories.date.formatted(.dateTime.month().day()))")
+                        .accessibilityLabel("内訳 \(categories.date.formatted(date: .numeric, time: .shortened)) の解析")
+                } else {
+                    Text("内訳 \(categories.date.formatted(date: .numeric, time: .shortened)) の解析")
+                }
+            } else {
+                Text("内訳はアプリで「Mac全体」を解析")
+            }
+        }
+        .font(.caption2)
+        .foregroundStyle(.secondary)
+        .lineLimit(family == .systemSmall ? 2 : 1)
     }
 
     private func small(_ volume: VolumeInfo) -> some View {
@@ -67,16 +116,21 @@ struct StorageWidgetContent: View {
             heading
             Spacer(minLength: 0)
             availableCapacity(volume)
-            capacityGauge(volume)
+            capacityChart(volume)
             Text("\(volume.availableFraction.formatted(.percent.precision(.fractionLength(0)))) 空き")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            categoryStatus
         }
     }
 
     private func medium(_ volume: VolumeInfo) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            heading
+        VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                heading
+                Spacer()
+                updatedAt
+            }
             HStack(alignment: .center, spacing: 16) {
                 availableCapacity(volume)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -89,19 +143,14 @@ struct StorageWidgetContent: View {
                 .lineLimit(1)
             }
             Spacer(minLength: 0)
-            capacityGauge(volume)
-            HStack {
-                Text("\(volume.availableFraction.formatted(.percent.precision(.fractionLength(0)))) 空き")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 4)
-                updatedAt
-            }
+            capacityChart(volume)
+            categoryLegend(volume)
+            categoryStatus
         }
     }
 
     private func large(_ volume: VolumeInfo) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 6) {
             heading
             Text(volume.name)
                 .font(.headline)
@@ -109,10 +158,12 @@ struct StorageWidgetContent: View {
                 .truncationMode(.middle)
             Spacer(minLength: 0)
             availableCapacity(volume)
-            capacityGauge(volume)
+            capacityChart(volume)
             Text("\(volume.availableFraction.formatted(.percent.precision(.fractionLength(0)))) 空き")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
+            categoryLegend(volume)
+            categoryStatus
             Divider()
             LabeledContent("使用済み", value: Self.bytes(volume.usedBytes))
             LabeledContent("総容量", value: Self.bytes(volume.totalBytes))
@@ -149,3 +200,16 @@ struct StorageWidgetContent: View {
     }
 }
 
+private extension StorageCategory {
+    var color: Color {
+        switch self {
+        case .applications: return .red
+        case .documents: return .orange
+        case .photos: return .yellow
+        case .developer: return .green
+        case .media: return .blue
+        case .other: return .gray
+        case .free: return Color.gray.opacity(0.2)
+        }
+    }
+}

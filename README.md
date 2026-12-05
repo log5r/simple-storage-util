@@ -77,11 +77,17 @@ macOSのデスクトップ・通知センターに、起動ディスクの空き
 
 小サイズは空き容量と空き割合、中サイズは使用済み・総容量と更新時刻、大サイズはボリューム名も表示します。ウィジェットをクリックするとStorageScopeが開きます。サイズはmacOSが提供する3段階で、任意の幅・高さを指定するものではありません。
 
-アプリを終了しても、ウィジェット自身が起動ディスクの容量情報を取得します。フォルダのスキャン、フルディスクアクセス、App Groupsの設定は不要です。15分後の再取得を要求しますが、実際の更新時刻はWidgetKitが調整するため、リアルタイム表示ではありません。取得できない場合はエラー表示に切り替え、次回更新時に再試行します。サンプル値はギャラリーのプレビューだけに使用します。
+アプリを終了しても、ウィジェット自身が起動ディスクの容量情報を取得します。空き容量の取得にはフォルダのスキャン、フルディスクアクセス、App Groupsの設定は不要です。15分後の再取得を要求しますが、実際の更新時刻はWidgetKitが調整するため、リアルタイム表示ではありません。取得できない場合はエラー表示に切り替え、次回更新時に再試行します。サンプル値はギャラリーのプレビューだけに使用します。
 
 表示対象は起動ディスクのデータボリュームです。アプリで選択したフォルダや外付けドライブには連動しません。空き容量はファイルシステムが返す値で、削除可能領域の見積もりは加えないため、Finderやシステム設定の「利用可能」と異なる場合があります。
 
-[Apple HIGのWidgets](https://developer.apple.com/design/human-interface-guidelines/widgets)に沿い、標準の`Gauge`・`LabeledContent`、システムフォント、SF Symbols、WidgetKitの標準余白を使用しています。ゲージは標準の`accessoryLinear`で、丸印の位置が空き割合（左端0%、右端100%）を表し、割合を数値でも併記します。macOSの`linearCapacity`は内部のAppKitビューがウィジェットで描画できず禁止マークになるため使用しません（[WidgetKitの対応ビュー](https://developer.apple.com/documentation/widgetkit/swiftui-views)）。背景は`containerBackground(for: .widget)`に任せ、ライト・ダーク表示やデスクトップの色調調整に対応します。更新方針は[WidgetKitの更新ガイド](https://developer.apple.com/documentation/widgetkit/keeping-a-widget-up-to-date)を参照しています。
+[Apple HIGのWidgets](https://developer.apple.com/design/human-interface-guidelines/widgets)と[Charts](https://developer.apple.com/design/human-interface-guidelines/charts)に沿い、標準のSwift Chartsの積み上げ棒グラフ・`LabeledContent`、システムフォント、SF Symbols、WidgetKitの標準余白を使用しています。色はアプリ＝赤、書類＝オレンジ、写真＝黄、開発関連＝緑、音楽・動画＝青、その他・未集計＝グレー、空き＝薄いグレーで固定します。区間の幅は総容量に対する実際の割合です。中・大サイズには凡例、大サイズにはカテゴリーの容量も表示し、VoiceOverでも各区間の名前と容量を確認できます。背景は`containerBackground(for: .widget)`に任せます。macOSのウィジェットスタイルが単色表示の場合はシステムの色調調整に従います。
+
+カテゴリーの内訳は、更新後のアプリで「Mac全体」を解析すると保存されます。既存の解析ツリーから割当容量を集計するため、追加のファイル走査やクラウドファイルのダウンロードは行いません。`.app`、写真ライブラリ、開発フォルダ、ファイル拡張子など、このアプリで判別できる分類を使います。分類済みのフォルダと子孫を二重計上せず、判別できないデータ・アクセスできない領域・OSの容量との差分は「その他・未集計」に含めます。macOSのストレージ設定の分類とは一致しません。
+
+内訳には解析日時を併記し、空き容量は従来どおり独立して再取得します。再解析すると内訳も更新されます。未解析・キャッシュ破損・総容量の変化・カテゴリー合計が現在の使用量を超える場合は、内訳を推測せず「その他・未集計」と「空き」の2区分で表示します。フォルダ単独・外付けディスク・中断した解析では起動ディスクの内訳を上書きしません。
+
+ローカル署名で動作する構成に合わせ、集計値と解析日時だけを`~/Library/Application Support/dev.log5.StorageScope/widget-categories.json`に原子的に保存します。Widget Extensionにはこの1ファイルだけの読み取り専用[Sandbox例外](https://developer.apple.com/library/archive/documentation/Miscellaneous/Reference/EntitlementKeyReference/Chapters/AppSandboxTemporaryExceptionEntitlements.html)を指定しています。ファイル名や解析対象のパスは共有しません。App Store向けに配布する場合は署名済みApp Groupsへの移行を検討してください。更新方針は[WidgetKitの更新ガイド](https://developer.apple.com/documentation/widgetkit/keeping-a-widget-up-to-date)を参照しています。
 
 Xcodeでは`StorageWidgetExtension/StorageWidget.swift`の小・中・大のPreviewから確認できます。Extensionは`SimpleStorageUtil`のビルド時にアプリ内へ組み込まれ、`start.sh`と`install.sh`は両方をローカル実行用にアドホック署名します。
 
@@ -144,7 +150,7 @@ Testsは一時ディレクトリ内に実ファイルを作り、割当容量、
 
 ウィジェットの容量計算・境界値・起動ディスク選択・取得失敗、プレビューと実データの分離、更新要求・再取得・復旧もユニットテストで確認します。インストーラーは模擬`xcodebuild`を使い、アプリと拡張機能がある場合の自動選択、複数候補、明示指定を検証します。強制終了・終了待ち・タイムアウトはAppKitのモックで検証し、一時ディレクトリ内の模擬アプリで配置の順序や失敗時の保護も確認します。実アプリの起動・終了やシステムへの登録は行いません。
 
-描画回帰テストは`ImageRenderer`で小・中・大、ライト／ダーク、空き容量0・50・100%、取得失敗、長いボリューム名の計30パターンを確認します。空白画像・未対応ビューの黄色い禁止マーク・外縁へのはみ出しを検出します。`STORAGE_WIDGET_RENDER_OUTPUT=/tmp/StorageWidgetSnapshots bash Tests/run-tests.sh`で確認用PNGも出力できます。表示を変更した際は、Macの`/System/Library/CoreServices/WidgetKit Simulator.app`でもStorageScopeを選び、実際のExtensionが生成する「Timeline」を小・中・大に切り替え、Reload後の容量・ゲージ・更新時刻を確認してください。通常のアプリ内で`NSHostingView`が描画できるだけでは、ウィジェット対応の確認にはなりません。検証後は起動したアプリとWidgetKit Simulatorを終了します。
+描画回帰テストは`ImageRenderer`で小・中・大、ライト／ダーク、空き容量0・50・100%、取得失敗、長いボリューム名、未解析の計36パターンを確認します。空白画像・未対応ビューの黄色い禁止マーク・外縁へのはみ出しを検出し、分類の色が一定の順序で描画されることも確認します。カテゴリーの集計・重複防止・保存と復元・不正データ・古い集計と現在容量の不整合もユニットテストで確認します。`STORAGE_WIDGET_RENDER_OUTPUT=/tmp/StorageWidgetSnapshots bash Tests/run-tests.sh`で確認用PNGも出力できます。表示を変更した際は、Macの`/System/Library/CoreServices/WidgetKit Simulator.app`でもStorageScopeを選び、実際のExtensionが生成する「Timeline」を小・中・大に切り替え、Reload後の容量・ゲージ・更新時刻を確認してください。通常のアプリ内で`NSHostingView`が描画できるだけでは、ウィジェット対応の確認にはなりません。検証後は起動したアプリとWidgetKit Simulatorを終了します。
 
 ## 集計の意味と制限
 

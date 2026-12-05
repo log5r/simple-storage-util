@@ -18,7 +18,7 @@ struct StorageWidgetProviderTests {
         let secondVolume = VolumeInfo(name: "Test Data", totalBytes: 1_000, availableBytes: 250)
         var currentVolume: VolumeInfo? = firstVolume
         var readCount = 0
-        let provider = StorageWidgetProvider {
+        let provider = StorageWidgetProvider(readCategories: { nil }) {
             readCount += 1
             return currentVolume
         }
@@ -76,6 +76,22 @@ struct StorageWidgetProviderTests {
                    "A later successful read must recover without restarting the app")
         try expect(readCount == 6, "Recovery must obtain a fresh measurement")
         print("PASS recovery after a failed volume read")
+        var cached: StorageCategorySnapshot? = StorageCategorySnapshot(version: 1, date: date,
+            volumeTotalBytes: 1000, amounts: [.init(category: .applications, bytes: 100)])
+        var categoryReads = 0
+        let categorized = StorageWidgetProvider(readCategories: { categoryReads += 1; return cached },
+                                               readVolume: { firstVolume })
+        _ = categorized.snapshot(isPreview: true, at: date)
+        try expect(categoryReads == 0, "Gallery must not read the real category cache")
+        try expect(categorized.snapshot(isPreview: false, at: date).categories == cached,
+                   "Real snapshots must include saved analysis")
+        cached = StorageCategorySnapshot(version: 1, date: date, volumeTotalBytes: 1000,
+                                        amounts: [.init(category: .applications, bytes: 900)])
+        try expect(categorized.timeline(at: date).entries.first?.categories == nil,
+                   "Stale categories larger than current used space must be hidden")
+        cached = nil
+        try expect(categorized.snapshot(isPreview: false, at: date).categories == nil,
+                   "A missing cache must not substitute gallery categories")
         print("All storage widget provider tests passed.")
     }
 }

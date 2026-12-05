@@ -11,6 +11,17 @@ xcrun swiftc -swift-version 5 \
   -module-cache-path "$STORAGE_TEST_BUILD/module-cache" \
   "$STORAGE_PROJECT_ROOT/Shared/LocalFileAccess.swift" \
   "$STORAGE_PROJECT_ROOT/Shared/VolumeInfo.swift" \
+  "$STORAGE_PROJECT_ROOT/Shared/StorageCategorySnapshot.swift" \
+  "$STORAGE_PROJECT_ROOT/SimpleStorageUtil/StorageScanner.swift" \
+  "$STORAGE_PROJECT_ROOT/SimpleStorageUtil/StorageCategoryAnalyzer.swift" \
+  "$STORAGE_PROJECT_ROOT/Tests/StorageCategoryTests.swift" \
+  -o "$STORAGE_TEST_BUILD/category-tests"
+"$STORAGE_TEST_BUILD/category-tests"
+
+xcrun swiftc -swift-version 5 \
+  -module-cache-path "$STORAGE_TEST_BUILD/module-cache" \
+  "$STORAGE_PROJECT_ROOT/Shared/LocalFileAccess.swift" \
+  "$STORAGE_PROJECT_ROOT/Shared/VolumeInfo.swift" \
   "$STORAGE_PROJECT_ROOT/Tests/VolumeInfoTests.swift" \
   -o "$STORAGE_TEST_BUILD/volume-info-tests"
 "$STORAGE_TEST_BUILD/volume-info-tests"
@@ -19,6 +30,7 @@ xcrun swiftc -swift-version 5 \
   -module-cache-path "$STORAGE_TEST_BUILD/module-cache" \
   "$STORAGE_PROJECT_ROOT/Shared/LocalFileAccess.swift" \
   "$STORAGE_PROJECT_ROOT/Shared/VolumeInfo.swift" \
+  "$STORAGE_PROJECT_ROOT/Shared/StorageCategorySnapshot.swift" \
   "$STORAGE_PROJECT_ROOT/StorageWidgetExtension/StorageWidgetProvider.swift" \
   "$STORAGE_PROJECT_ROOT/Tests/StorageWidgetProviderTests.swift" \
   -o "$STORAGE_TEST_BUILD/widget-provider-tests"
@@ -28,6 +40,7 @@ xcrun swiftc -swift-version 5 \
   -module-cache-path "$STORAGE_TEST_BUILD/module-cache" \
   "$STORAGE_PROJECT_ROOT/Shared/LocalFileAccess.swift" \
   "$STORAGE_PROJECT_ROOT/Shared/VolumeInfo.swift" \
+  "$STORAGE_PROJECT_ROOT/Shared/StorageCategorySnapshot.swift" \
   "$STORAGE_PROJECT_ROOT/StorageWidgetExtension/StorageWidgetProvider.swift" \
   "$STORAGE_PROJECT_ROOT/StorageWidgetExtension/StorageWidgetView.swift" \
   "$STORAGE_PROJECT_ROOT/Tests/StorageWidgetRenderingTests.swift" \
@@ -75,6 +88,7 @@ for STORAGE_TEST_SUITE in StorageStore StorageReportStore; do
     -module-cache-path "$STORAGE_TEST_BUILD/module-cache" \
     "$STORAGE_PROJECT_ROOT/Shared/LocalFileAccess.swift" \
     "$STORAGE_PROJECT_ROOT/Shared/VolumeInfo.swift" \
+    "$STORAGE_PROJECT_ROOT/Shared/StorageCategorySnapshot.swift" \
     "$STORAGE_PROJECT_ROOT/SimpleStorageUtil/StorageScanner.swift" \
     "$STORAGE_PROJECT_ROOT/SimpleStorageUtil/StorageReport.swift" \
     "$STORAGE_PROJECT_ROOT/SimpleStorageUtil/CleanupPolicy.swift" \
@@ -86,6 +100,7 @@ for STORAGE_TEST_SUITE in StorageStore StorageReportStore; do
     "$STORAGE_PROJECT_ROOT/SimpleStorageUtil/ExternalStorage.swift" \
     "$STORAGE_PROJECT_ROOT/SimpleStorageUtil/RelocationPolicy.swift" \
     "$STORAGE_PROJECT_ROOT/SimpleStorageUtil/RelocationStore.swift" \
+    "$STORAGE_PROJECT_ROOT/SimpleStorageUtil/StorageCategoryAnalyzer.swift" \
     "$STORAGE_PROJECT_ROOT/SimpleStorageUtil/StorageStore.swift" \
     "$STORAGE_PROJECT_ROOT/Tests/${STORAGE_TEST_SUITE}Tests.swift" \
     -o "$STORAGE_TEST_BUILD/$STORAGE_TEST_SUITE-tests"

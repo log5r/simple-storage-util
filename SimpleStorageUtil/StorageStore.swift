@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Foundation
 import UniformTypeIdentifiers
+import WidgetKit
 
 /// All routes use the same point-in-time file inventory.
 enum StorageRoute: String, CaseIterable, Identifiable {
@@ -106,6 +107,7 @@ private struct IndexedScan: Sendable {
     let largestFiles: [StorageEntry]
     let allFiles: [StorageEntry]
     let systemData: [StorageEntry]
+    let widgetCategories: StorageCategorySnapshot?
 
     static func build(_ result: ScanResult) -> IndexedScan {
         var files: [StorageEntry] = []
@@ -137,7 +139,10 @@ private struct IndexedScan: Sendable {
         return IndexedScan(result: result,
                            largestFiles: Array(files.prefix(StorageStore.displayedRowLimit)),
                            allFiles: files,
-                           systemData: distinct.sorted(by: sizeOrder))
+                           systemData: distinct.sorted(by: sizeOrder),
+                           widgetCategories: VolumeInfo.read(at: result.root.url).flatMap {
+                               StorageCategoryAnalyzer.snapshot(result: result, volume: $0)
+                           })
     }
 
     static func sizeOrder(_ lhs: StorageEntry, _ rhs: StorageEntry) -> Bool {
@@ -459,6 +464,14 @@ final class StorageStore: ObservableObject {
             self.systemDataEntries = indexed.systemData
             self.allFiles = indexed.allFiles
             self.result = indexed.result
+            if let categories = indexed.widgetCategories, let url = StorageCategoryCache.defaultURL {
+                do {
+                    try StorageCategoryCache.save(categories, to: url)
+                    WidgetCenter.shared.reloadTimelines(ofKind: "StorageCapacityWidget")
+                } catch {
+                    self.errorMessage = "ウィジェットの内訳を保存できませんでした。\n\(error.localizedDescription)"
+                }
+            }
             self.rebuildCleanupCandidates()
             self.relocation.updateInventory(files: indexed.allFiles, root: destination,
                                             completedAt: indexed.result.finishedAt)
