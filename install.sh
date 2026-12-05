@@ -12,9 +12,9 @@ usage() {
 
   --project PATH        .xcodeprojを指定
   --workspace PATH      .xcworkspaceを指定（--schemeも指定してください）
-  --scheme NAME         スキームを指定（アプリの候補が1つなら自動選択）
+  --scheme NAME         スキームを指定（候補が1つなら自動選択）
   --app-target NAME     配置するアプリのターゲット（複数ある場合）
-  --configuration NAME ビルド構成（既定: Release）
+  --configuration NAME  ビルド構成（既定: Release）
   --destination DIR     配置先フォルダ（既定: ~/Applications）
   --project-signing     Xcodeプロジェクトの署名設定を使用
   --app PATH            ビルド済みの.appを配置（ビルドを省略）
@@ -29,6 +29,10 @@ fail() { printf 'エラー: %s\n' "$*" >&2; exit 1; }
 plist() { /usr/libexec/PlistBuddy -c "Print $2" "$1" 2>/dev/null; }
 absolute_dir() { (cd -- "$1" && pwd -P); }
 need_value() { [[ $# -ge 2 && -n "$2" ]] || fail "$1 に値が必要です。"; }
+
+# Scheme used when --scheme is omitted. Leave empty to pick the only scheme
+# automatically; set it to the macOS app's scheme when the project has several.
+default_scheme=""
 
 script_dir="$(absolute_dir "$(dirname -- "$0")")"
 container=""; container_type=""; scheme=""; app_target=""
@@ -95,6 +99,7 @@ if [[ -z "$source_app" ]]; then
   container="$(absolute_dir "$container")"
   build_root="$(dirname -- "$container")/build/InstallDerivedData"
   xcode_args=("-$container_type" "$container")
+  [[ -n "$scheme" ]] || scheme="$default_scheme"
   if [[ -z "$scheme" ]]; then
     xcodebuild "${xcode_args[@]}" -list -json > "$scratch/list.plist"
     /usr/bin/plutil -convert xml1 "$scratch/list.plist"
@@ -102,38 +107,9 @@ if [[ -z "$source_app" ]]; then
     while value="$(plist "$scratch/list.plist" ":$container_type:schemes:$index")"; do
       schemes+=("$value"); index=$((index + 1))
     done
-    if [[ ${#schemes[@]} -gt 1 ]]; then
-      app_schemes=()
-      for candidate_scheme in "${schemes[@]}"; do
-        xcodebuild "${xcode_args[@]}" -scheme "$candidate_scheme" \
-          -configuration "$configuration" -destination 'generic/platform=macOS' \
-          -derivedDataPath "$build_root" -showBuildSettings -json > "$scratch/candidate.plist"
-        /usr/bin/plutil -convert xml1 "$scratch/candidate.plist"
-        candidate_has_app=false; candidate_is_other_target=false; index=0
-        while candidate_target="$(plist "$scratch/candidate.plist" ":$index:target")"; do
-          prefix=":$index:buildSettings"
-          candidate_product="$(plist "$scratch/candidate.plist" "$prefix:PRODUCT_TYPE" || true)"
-          if [[ "$candidate_product" == com.apple.product-type.application &&
-                "$(plist "$scratch/candidate.plist" "$prefix:PLATFORM_NAME" || true)" == macosx ]]; then
-            candidate_has_app=true
-          elif [[ "$candidate_target" == "$candidate_scheme" ]]; then
-            # An auto-generated extension scheme also includes its containing
-            # app's settings. The same-named target identifies that scheme.
-            candidate_is_other_target=true
-          fi
-          index=$((index + 1))
-        done
-        if [[ "$candidate_has_app" == true && "$candidate_is_other_target" == false ]]; then
-          app_schemes+=("$candidate_scheme")
-        fi
-      done
-      if [[ ${#app_schemes[@]} -gt 0 ]]; then
-        schemes=("${app_schemes[@]}")
-      fi
-    fi
     if [[ ${#schemes[@]} -ne 1 ]]; then
       printf 'スキーム候補: %s\n' "${schemes[*]:-（なし）}" >&2
-      fail '--schemeでビルドするスキームを指定してください。'
+      fail '--schemeでmacOSアプリのスキームを指定してください（install.shのdefault_schemeにも設定できます）。'
     fi
     scheme="${schemes[0]}"
   fi

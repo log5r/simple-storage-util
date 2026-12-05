@@ -98,17 +98,17 @@ Xcodeでは`StorageWidgetExtension/StorageWidget.swift`の小・中・大のPrev
 `install.sh` はReleaseビルドしたアプリを `~/Applications` に配置します。以後はSpotlight・Raycastから `StorageScope` を検索して起動できます。コードの変更を反映するときは、そのまま再実行してください。起動中のアプリは配置直前に自動で強制終了します。配置後の自動起動は行いません。
 
 ```sh
-./install.sh
+./install.sh --scheme SimpleStorageUtil
 ```
 
-このスクリプトは単体で他のXcodeプロジェクトにもコピーして使えます。スクリプトと同じフォルダにある `.xcworkspace` を優先し、なければ `.xcodeproj` を検出します。プロジェクト・macOSアプリをビルドするスキーム・macOSアプリの候補が1つなら自動選択し、アプリのファイル名はビルド設定から取得します。自動生成された拡張機能スキームは除外するため、Widget Extensionがあっても引数なしで実行できます。候補が複数ある場合は引数で指定します。
+このスクリプトは単体で他のXcodeプロジェクトにもコピーして使えます。スクリプトと同じフォルダにある `.xcworkspace` を優先し、なければ `.xcodeproj` を検出します。スキームが1つなら自動選択します。拡張機能用など複数のスキームがある場合は、アプリ用のスキームを `--scheme` で指定してください。毎回同じスキームを使う場合は、スクリプトの `default_scheme` に設定できます。コマンドラインの指定が優先されます。アプリのファイル名はビルド設定から取得します。
 
 ```sh
 ./install.sh --project MyApp.xcodeproj --scheme MyApp
 ./install.sh --workspace MyApp.xcworkspace --scheme MyApp
 ./install.sh --scheme MyApp --app-target MyApp
-./install.sh --destination /Applications
-./install.sh --project-signing
+./install.sh --scheme SimpleStorageUtil --destination /Applications
+./install.sh --scheme SimpleStorageUtil --project-signing
 ./install.sh --app /absolute/path/to/MyApp.app
 ./install.sh --help
 ```
@@ -148,7 +148,7 @@ bash Tests/run-tests.sh
 
 Testsは一時ディレクトリ内に実ファイルを作り、割当容量、ハードリンク、隠し項目、シンボリックリンク、疎ファイル、アクセス拒否、深い階層、キャンセル、画面用状態、日時とサイズによる整理候補の判定、保護対象、確認後の変更検出、部分失敗、復元、同名衝突（確認直後の作成を含む）、保存場所の差し替え、履歴の再読み込み・破損を検証します。ゴミ箱操作はテスト用の処理に置き換え、ユーザーのファイルをゴミ箱へ移動するテストは実行しません。Debugビルドは `--scan /absolute/path` で指定フォルダを解析して起動することもできます。
 
-ウィジェットの容量計算・境界値・起動ディスク選択・取得失敗、プレビューと実データの分離、更新要求・再取得・復旧もユニットテストで確認します。インストーラーは模擬`xcodebuild`を使い、アプリと拡張機能がある場合の自動選択、複数候補、明示指定を検証します。強制終了・終了待ち・タイムアウトはAppKitのモックで検証し、一時ディレクトリ内の模擬アプリで配置の順序や失敗時の保護も確認します。実アプリの起動・終了やシステムへの登録は行いません。
+ウィジェットの容量計算・境界値・起動ディスク選択・取得失敗、プレビューと実データの分離、更新要求・再取得・復旧もユニットテストで確認します。インストーラーは模擬`xcodebuild`を使い、単一スキームの自動選択、複数候補の案内、既定スキームと明示指定の優先順位を検証します。強制終了・終了待ち・タイムアウトはAppKitのモックで検証し、一時ディレクトリ内の模擬アプリで配置の順序や失敗時の保護も確認します。実アプリの起動・終了やシステムへの登録は行いません。
 
 描画回帰テストは`ImageRenderer`で小・中・大、ライト／ダーク、空き容量0・50・100%、取得失敗、長いボリューム名、未解析の計36パターンを確認します。空白画像・未対応ビューの黄色い禁止マーク・外縁へのはみ出しを検出し、分類の色が一定の順序で描画されることも確認します。カテゴリーの集計・重複防止・保存と復元・不正データ・古い集計と現在容量の不整合もユニットテストで確認します。`STORAGE_WIDGET_RENDER_OUTPUT=/tmp/StorageWidgetSnapshots bash Tests/run-tests.sh`で確認用PNGも出力できます。表示を変更した際は、Macの`/System/Library/CoreServices/WidgetKit Simulator.app`でもStorageScopeを選び、実際のExtensionが生成する「Timeline」を小・中・大に切り替え、Reload後の容量・ゲージ・更新時刻を確認してください。通常のアプリ内で`NSHostingView`が描画できるだけでは、ウィジェット対応の確認にはなりません。検証後は起動したアプリとWidgetKit Simulatorを終了します。
 

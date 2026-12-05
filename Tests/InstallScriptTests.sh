@@ -77,14 +77,14 @@ run_case() {
 }
 
 run_case single 73 'ビルド: MainApp / Release'
+for fixture in extension custom two_apps two_custom; do
+  run_case "$fixture" 1 '--schemeでmacOSアプリのスキームを指定してください'
+done
+printf 'PASS installer selects a single scheme and reports ambiguous schemes\n'
+
+# Configure the disposable installer to exercise the default and its CLI override.
+sed -i '' 's/^default_scheme=""$/default_scheme="MainApp"/' "$STORAGE_INSTALL_TEST_ROOT/project/install.sh"
 run_case extension 73 'ビルド: MainApp / Release'
-run_case custom 73 'ビルド: ReleaseBuild / Release'
-printf 'PASS installer selects the unique macOS app scheme, including custom names\n'
-
-run_case two_apps 1 '--schemeでビルドするスキームを指定してください。'
-run_case two_custom 1 '--schemeでビルドするスキームを指定してください。'
-printf 'PASS installer preserves ambiguity for multiple applications or app schemes\n'
-
 run_case two_apps 73 'ビルド: SecondApp / Debug' \
   --scheme SecondApp --app-target SecondApp --configuration Debug
 [[ "$(cat "$STORAGE_INSTALL_TEST_ROOT/calls")" != *'-list'* ]] || {
